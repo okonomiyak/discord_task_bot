@@ -14,7 +14,7 @@ use crate::{
     hw_notify::{role_allowed_mentions, suppress_link_previews, with_role_mention},
     models::{
         Homework, HwKind, HwQuery, HwRepeat, HwSettings, HwSettingsPatch, NewHomework, Priority,
-        Task, TaskQuery, TaskSort, TaskStatus,
+        Task, TaskQuery, TaskSort, TaskStatus, UserSettings, UserSettingsPatch, personal_owner,
     },
     stats::{self as hw_stats, ClassStats, HwStats, StatsPeriod},
     time::{DUE_FORMAT, due_to_utc, local_now, next_weekly, parse_due_input, parse_time, timezone},
@@ -28,6 +28,10 @@ const TODO_OVERDUE_DAYS: i64 = 7;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/me", get(me))
+        .route(
+            "/me/settings",
+            get(get_my_settings).patch(update_my_settings),
+        )
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", delete(delete_token))
         .route("/guilds/{gid}/subjects", get(subjects))
@@ -74,6 +78,59 @@ fn parse_due(input: &str, settings: &HwSettings) -> Result<String, ApiError> {
                 "期限「{input}」を解釈できませんでした（例: 明日 / 金曜 17:00 / 12/5）"
             ))
         })
+}
+
+/// 自分だけのスペースか
+fn is_personal(gid: &str) -> bool {
+    personal_owner(gid).is_some()
+}
+
+/// サーバーでだけ使える機能（タスク・サーバーの設定など）
+fn server_only(gid: &str) -> Result<(), ApiError> {
+    if is_personal(gid) {
+        Err(ApiError::bad_request(
+            "この機能はサーバーでだけ使えます（自分だけのスペースでは使えません）",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// クラスの人数（完了を記録したことがある人）。自分だけのスペースは 0
+async fn class_size(state: &AppState, gid: &str) -> Result<usize, ApiError> {
+    if is_personal(gid) {
+        return Ok(0);
+    }
+    Ok(state.db.hw_participants(gid.to_string()).await?.len())
+}
+
+/// 宿題・テストを探す。この場所になければ、自分だけのスペースからも探す
+/// （一覧で自分だけの分もいっしょに表示するので、サーバーの URL のままでも操作できるように）。
+/// 見つけた宿題と、その場所を返す
+async fn find_hw(
+    state: &AppState,
+    auth: &Auth,
+    gid: &str,
+    id: i64,
+) -> Result<(Homework, WebGuild), ApiError> {
+    let guild = auth.guild(state, gid)?.clone();
+    if let Some(hw) = state.db.hw_get(id, gid.to_string()).await? {
+        return Ok((hw, guild));
+    }
+    if gid != auth.personal.id
+        && let Some(hw) = state.db.hw_get(id, auth.personal.id.clone()).await?
+    {
+        return Ok((hw, auth.personal.clone()));
+    }
+    Err(ApiError::not_found(format!("#{id} が見つかりません")))
+}
+
+/// 期限順（newest_first なら新しい順）に並べる
+fn sort_homework(list: &mut [Homework], newest_first: bool) {
+    list.sort_by(|a, b| {
+        let order = a.due_date.cmp(&b.due_date).then(a.id.cmp(&b.id));
+        if newest_first { order.reverse() } else { order }
+    });
 }
 
 fn required(value: &str, name: &str, max_chars: usize) -> Result<String, ApiError> {
@@ -143,6 +200,8 @@ struct MeDto {
     name: String,
     avatar_url: Option<String>,
     guilds: Vec<GuildDto>,
+    /// 自分だけのスペース（guilds と同じように /api/guilds/{id}/... で使う）
+    personal: GuildDto,
 }
 
 #[derive(Serialize)]
@@ -179,6 +238,12 @@ async fn me(State(state): State<AppState>, auth: Auth) -> ApiResult<MeDto> {
         name: auth.username.clone(),
         avatar_url,
         guilds,
+        personal: GuildDto {
+            id: auth.personal.id.clone(),
+            name: auth.personal.name.clone(),
+            icon_url: None,
+            can_manage: true,
+        },
     }))
 }
 
@@ -279,7 +344,15 @@ async fn subjects(
     Path(gid): Path<String>,
 ) -> ApiResult<Vec<String>> {
     auth.guild(&state, &gid)?;
-    Ok(Json(state.db.hw_subjects(gid).await?))
+    let mut subjects = state.db.hw_subjects(gid.clone()).await?;
+    if gid != auth.personal.id {
+        for s in state.db.hw_subjects(auth.personal.id.clone()).await? {
+            if !subjects.contains(&s) {
+                subjects.push(s);
+            }
+        }
+    }
+    Ok(Json(subjects))
 }
 
 #[derive(Deserialize)]
@@ -320,7 +393,12 @@ async fn stats(
             },
         )
         .await?;
-    let participants = state.db.hw_participants(gid).await?;
+    // 自分だけのスペースにはクラスがない
+    let participants = if is_personal(&gid) {
+        vec![]
+    } else {
+        state.db.hw_participants(gid).await?
+    };
     Ok(Json(StatsDto {
         label,
         stats: hw_stats::compute(&list, &auth.user_id, now),
@@ -348,6 +426,8 @@ struct HwDto {
     created_by: String,
     repeat: bool,
     can_delete: bool,
+    /// 自分だけの宿題・テスト（他の人には見えない）
+    personal: bool,
     /// Google カレンダーの「予定を作成」画面のリンク
     gcal_url: Option<String>,
 }
@@ -368,6 +448,7 @@ fn hw_dto(
         done_count: hw.done_by.len(),
         done_by_me: hw.is_done_by(&auth.user_id),
         can_delete: hw.created_by == auth.user_id || guild.can_manage,
+        personal: hw.owner().is_some(),
         repeat: hw.repeat_id.is_some(),
         subject: hw.subject,
         title: hw.title,
@@ -393,6 +474,8 @@ struct HwListQuery {
     kind: Option<String>,
     from: Option<String>,
     until: Option<String>,
+    /// 1 なら、サーバーの一覧に自分だけの分もいっしょに入れる（やること・カレンダー用）
+    with_personal: Option<u8>,
 }
 
 async fn list_homework(
@@ -433,11 +516,22 @@ async fn list_homework(
         },
         s => return Err(ApiError::bad_request(format!("scope `{s}` は不正です"))),
     };
-    let class_size = state.db.hw_participants(gid.clone()).await?.len();
-    let list = state.db.hw_list(gid, query).await?;
+    let newest_first = query.newest_first;
+    let class_size = class_size(&state, &gid).await?;
+    let mut list = state.db.hw_list(gid.clone(), query.clone()).await?;
+    if q.with_personal == Some(1) && gid != auth.personal.id {
+        list.extend(state.db.hw_list(auth.personal.id.clone(), query).await?);
+        sort_homework(&mut list, newest_first);
+    }
     Ok(Json(
         list.into_iter()
-            .map(|hw| hw_dto(&state, hw, &auth, &guild, class_size))
+            .map(|hw| {
+                if hw.owner().is_some() {
+                    hw_dto(&state, hw, &auth, &auth.personal, 0)
+                } else {
+                    hw_dto(&state, hw, &auth, &guild, class_size)
+                }
+            })
             .collect(),
     ))
 }
@@ -464,7 +558,13 @@ async fn create_homework(
     let memo = optional(input.memo, "メモ", 1000)?;
     let settings = state.db.hw_settings(gid.clone()).await?;
     let due_date = parse_due(input.due.as_deref().unwrap_or(""), &settings)?;
-    let channel = state.db.announce_channel(gid.clone()).await?;
+    // 自分だけの宿題は Discord に投稿しない
+    let personal = is_personal(&gid);
+    let channel = if personal {
+        None
+    } else {
+        state.db.announce_channel(gid.clone()).await?
+    };
 
     let (id, created) = state
         .db
@@ -486,7 +586,7 @@ async fn create_homework(
         .await?
         .ok_or_else(|| ApiError::not_found("登録した宿題が見つかりません"))?;
 
-    if created {
+    if created && !personal {
         let content = format!(
             "{} <@{}> が Web から{}を登録しました：`#{}` **{}**｜{} — <t:{u}:f>（<t:{u}:R>）",
             hw.kind.emoji(),
@@ -538,7 +638,8 @@ async fn edit_homework(
     Path((gid, id)): Path<(String, i64)>,
     Json(input): Json<HwInput>,
 ) -> ApiResult<HwDto> {
-    let guild = auth.guild(&state, &gid)?.clone();
+    let (found, guild) = find_hw(&state, &auth, &gid, id).await?;
+    let space = found.guild_id.clone();
     let due_date = match input
         .due
         .as_deref()
@@ -546,7 +647,7 @@ async fn edit_homework(
         .filter(|d| !d.is_empty())
     {
         Some(due) => {
-            let settings = state.db.hw_settings(gid.clone()).await?;
+            let settings = state.db.hw_settings(space.clone()).await?;
             Some(parse_due(due, &settings)?)
         }
         None => None,
@@ -559,10 +660,10 @@ async fn edit_homework(
     };
     let hw = state
         .db
-        .hw_edit(id, gid, edit)
+        .hw_edit(id, space.clone(), edit)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("#{id} が見つかりません")))?;
-    let class_size = state.db.hw_participants(hw.guild_id.clone()).await?.len();
+    let class_size = class_size(&state, &space).await?;
     Ok(Json(hw_dto(&state, hw, &auth, &guild, class_size)))
 }
 
@@ -571,18 +672,13 @@ async fn delete_homework(
     auth: Auth,
     Path((gid, id)): Path<(String, i64)>,
 ) -> Result<StatusCode, ApiError> {
-    let guild = auth.guild(&state, &gid)?.clone();
-    let hw = state
-        .db
-        .hw_get(id, gid.clone())
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("#{id} が見つかりません")))?;
+    let (hw, guild) = find_hw(&state, &auth, &gid, id).await?;
     if hw.created_by != auth.user_id && !guild.can_manage {
         return Err(ApiError::forbidden(
             "削除できるのは登録した人か、メッセージの管理権限がある人だけです",
         ));
     }
-    state.db.hw_delete(id, gid).await?;
+    state.db.hw_delete(id, hw.guild_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -597,25 +693,21 @@ async fn set_done(
     Path((gid, id)): Path<(String, i64)>,
     Json(input): Json<DoneInput>,
 ) -> ApiResult<HwDto> {
-    let guild = auth.guild(&state, &gid)?.clone();
-    let hw = state
-        .db
-        .hw_get(id, gid.clone())
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("#{id} が見つかりません")))?;
+    let (hw, guild) = find_hw(&state, &auth, &gid, id).await?;
+    let space = hw.guild_id.clone();
     if hw.kind == HwKind::Exam {
         return Err(ApiError::bad_request("テストには完了の記録はありません"));
     }
     state
         .db
-        .hw_set_done(id, gid.clone(), auth.user_id.clone(), input.done)
+        .hw_set_done(id, space.clone(), auth.user_id.clone(), input.done)
         .await?;
     let hw = state
         .db
-        .hw_get(id, gid)
+        .hw_get(id, space.clone())
         .await?
         .ok_or_else(|| ApiError::not_found(format!("#{id} が見つかりません")))?;
-    let class_size = state.db.hw_participants(hw.guild_id.clone()).await?.len();
+    let class_size = class_size(&state, &space).await?;
     Ok(Json(hw_dto(&state, hw, &auth, &guild, class_size)))
 }
 
@@ -632,15 +724,29 @@ async fn done_by(
     auth: Auth,
     Path((gid, id)): Path<(String, i64)>,
 ) -> ApiResult<Vec<DoneUserDto>> {
-    auth.guild(&state, &gid)?;
-    let hw = state
-        .db
-        .hw_get(id, gid.clone())
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("#{id} が見つかりません")))?;
+    let (hw, _) = find_hw(&state, &auth, &gid, id).await?;
+    // 自分だけの宿題を完了にできるのは本人だけ
+    if hw.owner().is_some() {
+        let me = hw
+            .done_by
+            .iter()
+            .find(|u| **u == auth.user_id)
+            .map(|_| DoneUserDto {
+                id: auth.user_id.clone(),
+                name: auth.username.clone(),
+                avatar_url: auth.avatar.as_ref().map(|a| {
+                    format!(
+                        "https://cdn.discordapp.com/avatars/{}/{a}.png?size=64",
+                        auth.user_id
+                    )
+                }),
+            });
+        return Ok(Json(me.into_iter().collect()));
+    }
+    let space = hw.guild_id.clone();
     let mut users = Vec::with_capacity(hw.done_by.len());
     for user_id in hw.done_by {
-        let info = state.discord.member(&gid, &user_id).await;
+        let info = state.discord.member(&space, &user_id).await;
         users.push(DoneUserDto {
             name: info
                 .as_ref()
@@ -663,6 +769,8 @@ const SEARCH_LIMIT: usize = 50;
 #[derive(Deserialize)]
 struct SearchQuery {
     q: Option<String>,
+    /// 1 なら、自分だけの宿題・テストからも探す
+    with_personal: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -693,18 +801,17 @@ async fn search(
         ));
     }
 
-    let class_size = state.db.hw_participants(gid.clone()).await?.len();
-    let homework = state
-        .db
-        .hw_list(
-            gid.clone(),
-            HwQuery {
-                keyword: Some(keyword.to_string()),
-                newest_first: true,
-                ..Default::default()
-            },
-        )
-        .await?;
+    let class_size = class_size(&state, &gid).await?;
+    let query = HwQuery {
+        keyword: Some(keyword.to_string()),
+        newest_first: true,
+        ..Default::default()
+    };
+    let mut homework = state.db.hw_list(gid.clone(), query.clone()).await?;
+    if q.with_personal == Some(1) && gid != auth.personal.id {
+        homework.extend(state.db.hw_list(auth.personal.id.clone(), query).await?);
+        sort_homework(&mut homework, true);
+    }
     let tasks = state
         .db
         .list_tasks(
@@ -720,7 +827,13 @@ async fn search(
         homework: homework
             .into_iter()
             .take(SEARCH_LIMIT)
-            .map(|hw| hw_dto(&state, hw, &auth, &guild, class_size))
+            .map(|hw| {
+                if hw.owner().is_some() {
+                    hw_dto(&state, hw, &auth, &auth.personal, 0)
+                } else {
+                    hw_dto(&state, hw, &auth, &guild, class_size)
+                }
+            })
             .collect(),
         tasks: tasks.into_iter().take(SEARCH_LIMIT).map(task_dto).collect(),
     }))
@@ -790,6 +903,7 @@ async fn get_settings(
     Path(gid): Path<String>,
 ) -> ApiResult<SettingsDto> {
     auth.guild(&state, &gid)?;
+    server_only(&gid)?;
     Ok(Json(settings_dto(&state, &gid, &auth.user_id).await?))
 }
 
@@ -835,6 +949,7 @@ async fn update_settings(
     Json(input): Json<SettingsInput>,
 ) -> ApiResult<SettingsDto> {
     auth.guild(&state, &gid)?;
+    server_only(&gid)?;
     let channel_id = match input.channel_id.as_deref().map(str::trim) {
         None => None,
         Some("") => Some(None),
@@ -879,6 +994,85 @@ async fn update_settings(
     Ok(Json(settings_dto(&state, &gid, &auth.user_id).await?))
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// 自分の設定（/hw me と同じ。どのサーバーにも関係なく、その人に届く DM の設定）
+// ────────────────────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct MySettingsDto {
+    /// 自分だけの宿題・テストの DM 通知（期限の何秒前か、None でオフ）
+    remind_before: Option<i64>,
+    remind_choices: Vec<i64>,
+    /// 毎日のまとめを DM で受け取る時刻（None でオフ）
+    summary_time: Option<String>,
+    /// DM を送らない曜日（0 = 月曜 … 6 = 日曜）
+    quiet_days: Vec<u32>,
+    timezone: String,
+}
+
+fn my_settings_dto(s: UserSettings) -> MySettingsDto {
+    MySettingsDto {
+        remind_before: s.remind_before,
+        remind_choices: HwSettings::REMIND_CHOICES.to_vec(),
+        summary_time: s.summary_time,
+        quiet_days: (0..7).filter(|d| s.quiet_days & (1 << d) != 0).collect(),
+        timezone: timezone().to_string(),
+    }
+}
+
+async fn get_my_settings(State(state): State<AppState>, auth: Auth) -> ApiResult<MySettingsDto> {
+    Ok(Json(my_settings_dto(
+        state.db.user_settings(auth.user_id.clone()).await?,
+    )))
+}
+
+#[derive(Deserialize)]
+struct MySettingsInput {
+    /// 0 でオフ
+    remind_before: Option<i64>,
+    /// "off" でオフ
+    summary_time: Option<String>,
+    /// DM を送らない曜日（0 = 月曜 … 6 = 日曜）
+    quiet_days: Option<Vec<u32>>,
+}
+
+async fn update_my_settings(
+    State(state): State<AppState>,
+    auth: Auth,
+    Json(input): Json<MySettingsInput>,
+) -> ApiResult<MySettingsDto> {
+    let remind_before = match input.remind_before {
+        None => None,
+        Some(v) => Some(parse_remind(Some(v))?),
+    };
+    let summary_time = match input.summary_time.as_deref().map(str::trim) {
+        None => None,
+        Some("off" | "") => Some(None),
+        Some(t) => Some(Some(parse_hhmm(t, "まとめの時刻")?)),
+    };
+    let quiet_days = match input.quiet_days {
+        None => None,
+        Some(days) => {
+            if days.iter().any(|d| *d >= 7) {
+                return Err(ApiError::bad_request("曜日は 0（月曜）〜6（日曜）です"));
+            }
+            Some(days.iter().fold(0u8, |bits, d| bits | (1 << d)))
+        }
+    };
+    let s = state
+        .db
+        .user_update_settings(
+            auth.user_id.clone(),
+            UserSettingsPatch {
+                remind_before,
+                summary_time,
+                quiet_days,
+            },
+        )
+        .await?;
+    Ok(Json(my_settings_dto(s)))
+}
+
 #[derive(Deserialize)]
 struct NotifyInput {
     /// null / 0 でオフ
@@ -893,6 +1087,7 @@ async fn set_my_notify(
     Json(input): Json<NotifyInput>,
 ) -> ApiResult<SettingsDto> {
     auth.guild(&state, &gid)?;
+    server_only(&gid)?;
     let secs = parse_remind(input.remind_before)?;
     state
         .db
@@ -982,7 +1177,11 @@ async fn create_repeat(
         Some(t) => parse_hhmm(t, "時刻")?,
         None => state.db.hw_settings(gid.clone()).await?.default_time,
     };
-    let channel = state.db.announce_channel(gid.clone()).await?;
+    let channel = if is_personal(&gid) {
+        None
+    } else {
+        state.db.announce_channel(gid.clone()).await?
+    };
 
     let repeat = HwRepeat {
         id: 0,
@@ -1142,6 +1341,7 @@ async fn create_task(
     Json(input): Json<TaskInput>,
 ) -> Result<(StatusCode, Json<TaskDto>), ApiError> {
     auth.guild(&state, &gid)?;
+    server_only(&gid)?;
     let title = required(input.title.as_deref().unwrap_or(""), "タイトル", 100)?;
     let description = optional(input.description, "説明", 1000)?;
     let priority = parse_priority(input.priority.as_deref())?.unwrap_or(Priority::Medium);
@@ -1209,6 +1409,7 @@ async fn edit_task(
     Json(input): Json<TaskInput>,
 ) -> ApiResult<TaskDto> {
     auth.guild(&state, &gid)?;
+    server_only(&gid)?;
     let status = parse_status(input.status.as_deref())?;
     let due_date = match input
         .due
@@ -1262,6 +1463,7 @@ async fn remove_task(
     Path((gid, id)): Path<(String, i64)>,
 ) -> Result<StatusCode, ApiError> {
     auth.guild(&state, &gid)?;
+    server_only(&gid)?;
     let task = state
         .db
         .delete_task(id, gid)

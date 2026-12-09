@@ -25,8 +25,12 @@ const LONG_ABOUT: &str = "宿題ボード（Discord の宿題ボット）を操�
   hw todo                                    自分がまだ終わっていない宿題
   hw add 数学 \"ワーク p.10-15\" 明日          宿題を登録
   hw add 英語 \"単語テスト Unit5\" \"金曜 10:40\" --exam
+  hw add 塾 \"英単語 100個\" 金曜 --private      自分だけの宿題（他の人には見えない）
   hw done 12                                 #12 を完了にする
   hw list --json                             AI やスクリプト向けに JSON で出す
+  hw me --summary 7:30 --quiet 土日          自分の設定（DM のまとめ・送らない曜日）
+
+サーバーのほかに「自分だけ」（自分だけの宿題・テストの置き場所）も選べます: hw use 自分だけ
 
 期限の書き方: 明日 / 明後日 17:00 / 明日17時 / 金曜 / 12/5 / 12/5 13:00 / 2025-12-05
 （時刻を省略するとサーバーの設定の時刻）
@@ -91,6 +95,9 @@ enum Cmd {
         /// テストとして登録する
         #[arg(long)]
         exam: bool,
+        /// 自分だけの宿題・テストにする（他の人には見えず、Discord にも投稿されない）
+        #[arg(long)]
+        private: bool,
     },
     /// 自分の分を完了にする（ID は複数指定できる）
     Done {
@@ -124,6 +131,18 @@ enum Cmd {
     },
     /// 科目・内容・メモから探す（期限が過ぎたものも含む）
     Search { query: String },
+    /// 自分の設定（DM の通知・毎日のまとめ・送らない曜日）。何も指定しないと今の設定を表示
+    Me {
+        /// 自分だけの宿題・テストを DM で知らせるタイミング（例: 1日前 / 3時間前 / 2d / オフ）
+        #[arg(long)]
+        remind: Option<String>,
+        /// 毎日のまとめを DM で受け取る時刻（例: 7:30 / オフ）
+        #[arg(long)]
+        summary: Option<String>,
+        /// DM を送らない曜日（例: 土日 / 平日 / 月,水 / なし）
+        #[arg(long)]
+        quiet: Option<String>,
+    },
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -269,24 +288,31 @@ fn api(config: &Config) -> Result<Api> {
     Ok(Api::new(normalize_url(&url)?, token))
 }
 
-/// 操作するサーバーを決める（--guild > HW_GUILD > hw use で選んだもの > 1つだけならそれ）
-fn pick_guild(guilds: &[Value], wanted: Option<&str>) -> Result<String> {
+/// 操作するサーバーを決める（--guild > HW_GUILD > hw use で選んだもの > サーバーが1つならそれ、
+/// なければ自分だけのスペース）。personal は自分だけのスペース（`/api/me` の personal）
+fn pick_guild(guilds: &[Value], personal: &Value, wanted: Option<&str>) -> Result<String> {
     let id = |g: &Value| g["id"].as_str().unwrap_or("").to_string();
     let name = |g: &Value| g["name"].as_str().unwrap_or("").to_string();
+    let all: Vec<&Value> = guilds
+        .iter()
+        .chain(std::iter::once(personal).filter(|p| !id(p).is_empty()))
+        .collect();
     let names = || {
-        guilds
-            .iter()
+        all.iter()
             .map(|g| format!("  {}  {}", id(g), name(g)))
             .collect::<Vec<_>>()
             .join("\n")
     };
     match wanted.map(str::trim).filter(|w| !w.is_empty()) {
         Some(w) => {
-            if let Some(g) = guilds.iter().find(|g| id(g) == w) {
+            if matches!(w, "me" | "自分" | "personal") && !id(personal).is_empty() {
+                return Ok(id(personal));
+            }
+            if let Some(g) = all.iter().find(|g| id(g) == w) {
                 return Ok(id(g));
             }
             let lower = w.to_lowercase();
-            let hits: Vec<&Value> = guilds
+            let hits: Vec<&&Value> = all
                 .iter()
                 .filter(|g| name(g).to_lowercase().contains(&lower))
                 .collect();
@@ -304,7 +330,8 @@ fn pick_guild(guilds: &[Value], wanted: Option<&str>) -> Result<String> {
         }
         None => match guilds {
             [g] => Ok(id(g)),
-            [] => Err("使えるサーバーがありません（ボットがいるサーバーに参加してから、トークンを発行し直してください）".into()),
+            [] if !id(personal).is_empty() => Ok(id(personal)),
+            [] => Err("使えるサーバーがありません".into()),
             _ => Err(format!(
                 "サーバーが複数あります。hw use <名前> で選ぶか、--guild で指定してください:\n{}",
                 names()
@@ -378,13 +405,18 @@ fn hw_line(hw: &Value, now: i64) -> String {
         relative(hw["due_unix"].as_i64().unwrap_or(0), now),
     );
     if !is_exam {
-        line += &format!("  完了 {}人", hw["done_count"].as_i64().unwrap_or(0));
+        if hw["personal"] != true {
+            line += &format!("  完了 {}人", hw["done_count"].as_i64().unwrap_or(0));
+        }
         if hw["done_by_me"] == true {
             line += "  [自分は完了]";
         }
     }
     if hw["repeat"] == true {
         line += "  [毎週]";
+    }
+    if hw["personal"] == true {
+        line += "  [自分だけ]";
     }
     if let Some(memo) = hw["memo"].as_str().filter(|m| !m.is_empty()) {
         line += &format!("\n       メモ: {}", memo.replace('\n', " / "));
@@ -491,8 +523,20 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     let api = api(&config)?;
+
+    // 自分の設定はサーバーに関係ない
+    if let Cmd::Me {
+        remind,
+        summary,
+        quiet,
+    } = &cli.cmd
+    {
+        return my_settings(&api, remind, summary, quiet, json);
+    }
+
     let me = api.get("/me")?;
     let guilds = me["guilds"].as_array().cloned().unwrap_or_default();
+    let personal = me["personal"].clone();
     let wanted = cli
         .guild
         .clone()
@@ -510,8 +554,8 @@ fn run(cli: Cli) -> Result<()> {
                     me["name"].as_str().unwrap_or("?"),
                     me["id"].as_str().unwrap_or("?")
                 );
-                let current = pick_guild(&guilds, wanted.as_deref()).ok();
-                for g in &guilds {
+                let current = pick_guild(&guilds, &personal, wanted.as_deref()).ok();
+                for g in guilds.iter().chain(std::iter::once(&personal)) {
                     let id = g["id"].as_str().unwrap_or("");
                     let mark = if current.as_deref() == Some(id) {
                         "*"
@@ -523,22 +567,24 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Use { guild } => {
-            let id = pick_guild(&guilds, Some(&guild))?;
+            let id = pick_guild(&guilds, &personal, Some(&guild))?;
             config.guild = Some(id.clone());
             save_config(&config)?;
             let name = guilds
                 .iter()
+                .chain(std::iter::once(&personal))
                 .find(|g| g["id"] == id.as_str())
                 .and_then(|g| g["name"].as_str())
                 .unwrap_or("");
             println!("これからは「{name}」（{id}）を操作します");
         }
         cmd => {
-            let gid = pick_guild(&guilds, wanted.as_deref())?;
+            let gid = pick_guild(&guilds, &personal, wanted.as_deref())?;
             let g = |p: &str| format!("/guilds/{gid}{p}");
             match cmd {
                 Cmd::Todo => {
-                    let list = api.get(&g("/homework?scope=todo"))?;
+                    // 自分だけの分もいっしょに
+                    let list = api.get(&g("/homework?scope=todo&with_personal=1"))?;
                     if json {
                         print_json(&list)
                     } else {
@@ -561,9 +607,14 @@ fn run(cli: Cli) -> Result<()> {
                     due,
                     memo,
                     exam,
+                    private,
                 } => {
+                    let path = match personal["id"].as_str() {
+                        Some(pid) if private => format!("/guilds/{pid}/homework"),
+                        _ => g("/homework"),
+                    };
                     let hw = api.post(
-                        &g("/homework"),
+                        &path,
                         json!({
                             "kind": if exam { "exam" } else { "homework" },
                             "subject": subject,
@@ -634,17 +685,160 @@ fn run(cli: Cli) -> Result<()> {
                             _ => format!("%{b:02X}"),
                         })
                         .collect();
-                    let res = api.get(&g(&format!("/search?q={q}")))?;
+                    let res = api.get(&g(&format!("/search?q={q}&with_personal=1")))?;
                     if json {
                         print_json(&res)
                     } else {
                         print_list(&res["homework"], "見つかりませんでした")
                     }
                 }
-                Cmd::Login { .. } | Cmd::Logout | Cmd::Whoami | Cmd::Use { .. } => unreachable!(),
+                Cmd::Login { .. }
+                | Cmd::Logout
+                | Cmd::Whoami
+                | Cmd::Use { .. }
+                | Cmd::Me { .. } => unreachable!(),
             }
         }
     }
+    Ok(())
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 自分の設定（hw me）
+// ────────────────────────────────────────────────────────────────────────────
+
+/// 「1日前」「3時間前」「2d」「1w」「オフ」を秒にする（オフは 0）
+fn parse_remind(input: &str) -> Result<i64> {
+    let s = input.trim();
+    if matches!(s, "off" | "OFF" | "オフ" | "なし" | "0") {
+        return Ok(0);
+    }
+    let s = s.trim_end_matches('前');
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let unit = &s[digits.len()..];
+    let n: i64 = digits
+        .parse()
+        .map_err(|_| format!("「{input}」を解釈できませんでした（例: 1日前 / 3時間前 / オフ）"))?;
+    let secs = match unit {
+        "h" | "時間" => 3600,
+        "d" | "日" => 86400,
+        "w" | "週" | "週間" => 7 * 86400,
+        _ => {
+            return Err(format!(
+                "「{input}」を解釈できませんでした（例: 1日前 / 3時間前 / オフ）"
+            ));
+        }
+    };
+    Ok(n * secs)
+}
+
+/// 秒を「1日前」のような表示にする
+fn remind_label(secs: Option<i64>) -> String {
+    match secs {
+        None | Some(0) => "オフ".to_string(),
+        Some(s) if s % (7 * 86400) == 0 => format!("{}週間前", s / (7 * 86400)),
+        Some(s) if s % 86400 == 0 => format!("{}日前", s / 86400),
+        Some(s) => format!("{}時間前", s / 3600),
+    }
+}
+
+const WEEKDAYS_FROM_MONDAY: [&str; 7] = ["月", "火", "水", "木", "金", "土", "日"];
+
+/// 「土日」「平日」「月,水」「なし」を曜日の番号（0 = 月曜 … 6 = 日曜）にする
+fn parse_quiet(input: &str) -> Result<Vec<u32>> {
+    let s = input.trim();
+    let err = || format!("曜日「{input}」を解釈できませんでした（例: 土日 / 平日 / 月,水 / なし）");
+    if matches!(s, "" | "なし" | "オフ" | "off" | "none") {
+        return Ok(vec![]);
+    }
+    let mut days = [false; 7];
+    let mut rest = s;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("平日") {
+            days[..5].iter_mut().for_each(|d| *d = true);
+            rest = r;
+            continue;
+        }
+        if let Some(r) = rest.strip_prefix("週末") {
+            days[5] = true;
+            days[6] = true;
+            rest = r;
+            continue;
+        }
+        if let Some(r) = rest
+            .strip_prefix("曜日")
+            .or_else(|| rest.strip_prefix('曜'))
+        {
+            rest = r;
+            continue;
+        }
+        let c = rest.chars().next().ok_or_else(err)?;
+        match WEEKDAYS_FROM_MONDAY.iter().position(|w| w.starts_with(c)) {
+            Some(i) => days[i] = true,
+            None if matches!(c, ',' | '、' | '・' | ' ' | '　' | '/' | 'と') => {}
+            None => return Err(err()),
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    Ok((0..7).filter(|i| days[*i as usize]).collect())
+}
+
+fn my_settings(
+    api: &Api,
+    remind: &Option<String>,
+    summary: &Option<String>,
+    quiet: &Option<String>,
+    json: bool,
+) -> Result<()> {
+    let mut body = serde_json::Map::new();
+    if let Some(r) = remind {
+        body.insert("remind_before".into(), json!(parse_remind(r)?));
+    }
+    if let Some(t) = summary {
+        let t = t.trim();
+        let off = matches!(t, "off" | "OFF" | "オフ" | "なし");
+        body.insert("summary_time".into(), json!(if off { "off" } else { t }));
+    }
+    if let Some(q) = quiet {
+        body.insert("quiet_days".into(), json!(parse_quiet(q)?));
+    }
+    let changed = !body.is_empty();
+    let s = if changed {
+        api.patch("/me/settings", Value::Object(body))?
+    } else {
+        api.get("/me/settings")?
+    };
+    if json {
+        print_json(&s);
+        return Ok(());
+    }
+    if changed {
+        println!("自分の設定を更新しました");
+    }
+    let quiet_days: Vec<&str> = s["quiet_days"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|d| d.as_u64())
+        .filter_map(|d| WEEKDAYS_FROM_MONDAY.get(d as usize).copied())
+        .collect();
+    println!(
+        "自分だけの宿題・テストの DM 通知: {}",
+        remind_label(s["remind_before"].as_i64())
+    );
+    println!(
+        "毎日のまとめ（DM）: {}",
+        s["summary_time"].as_str().unwrap_or("オフ")
+    );
+    println!(
+        "DM を送らない曜日: {}",
+        if quiet_days.is_empty() {
+            "なし".to_string()
+        } else {
+            quiet_days.join("・")
+        }
+    );
     Ok(())
 }
 
@@ -710,12 +904,45 @@ mod tests {
             json!({ "id": "1", "name": "3年2組" }),
             json!({ "id": "2", "name": "部活" }),
         ];
-        assert_eq!(pick_guild(&guilds, Some("2")).unwrap(), "2");
-        assert_eq!(pick_guild(&guilds, Some("2組")).unwrap(), "1");
-        assert!(pick_guild(&guilds, Some("なし")).is_err());
-        assert!(pick_guild(&guilds, None).unwrap_err().contains("hw use"));
-        assert_eq!(pick_guild(&guilds[..1], None).unwrap(), "1");
-        assert!(pick_guild(&[], None).is_err());
+        let personal = json!({ "id": "u9", "name": "自分だけ" });
+        assert_eq!(pick_guild(&guilds, &personal, Some("2")).unwrap(), "2");
+        assert_eq!(pick_guild(&guilds, &personal, Some("2組")).unwrap(), "1");
+        assert!(pick_guild(&guilds, &personal, Some("なし")).is_err());
+        assert!(
+            pick_guild(&guilds, &personal, None)
+                .unwrap_err()
+                .contains("hw use")
+        );
+        // サーバーが 1 つならそれ、なければ自分だけのスペース
+        assert_eq!(pick_guild(&guilds[..1], &personal, None).unwrap(), "1");
+        assert_eq!(pick_guild(&[], &personal, None).unwrap(), "u9");
+        // 自分だけのスペースは名前や「me」でも選べる
+        assert_eq!(
+            pick_guild(&guilds, &personal, Some("自分だけ")).unwrap(),
+            "u9"
+        );
+        assert_eq!(pick_guild(&guilds, &personal, Some("me")).unwrap(), "u9");
+        assert_eq!(pick_guild(&guilds, &personal, Some("u9")).unwrap(), "u9");
+    }
+
+    #[test]
+    fn parses_my_settings() {
+        assert_eq!(parse_remind("1日前").unwrap(), 86400);
+        assert_eq!(parse_remind("3時間前").unwrap(), 3 * 3600);
+        assert_eq!(parse_remind("2d").unwrap(), 2 * 86400);
+        assert_eq!(parse_remind("1w").unwrap(), 7 * 86400);
+        assert_eq!(parse_remind("オフ").unwrap(), 0);
+        assert!(parse_remind("そのうち").is_err());
+        assert_eq!(remind_label(Some(86400)), "1日前");
+        assert_eq!(remind_label(Some(7 * 86400)), "1週間前");
+        assert_eq!(remind_label(None), "オフ");
+
+        assert_eq!(parse_quiet("土日").unwrap(), vec![5, 6]);
+        assert_eq!(parse_quiet("土曜日と日曜日").unwrap(), vec![5, 6]);
+        assert_eq!(parse_quiet("平日").unwrap(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(parse_quiet("月,水").unwrap(), vec![0, 2]);
+        assert_eq!(parse_quiet("なし").unwrap(), Vec::<u32>::new());
+        assert!(parse_quiet("毎週").is_err());
     }
 
     #[test]

@@ -178,6 +178,21 @@ impl Database {
         self.call(move |conn| Ok(get(conn, id, &guild_id)?)).await
     }
 
+    /// ID だけで探す（どのサーバー・自分だけのスペースか分からないとき）。
+    /// 見せてよいかは呼び出し側で確かめること
+    pub async fn hw_get_any(&self, id: i64) -> Result<Option<Homework>, crate::Error> {
+        self.call(move |conn| {
+            Ok(conn
+                .query_row(
+                    &format!("SELECT {HW_COLUMNS} FROM homework h WHERE h.id = ?1"),
+                    params![id],
+                    row_to_homework,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
     pub async fn hw_list(
         &self,
         guild_id: String,
@@ -398,9 +413,12 @@ impl Database {
         self.call(|conn| {
             let guilds: Vec<String> = conn
                 .prepare(
-                    "SELECT guild_id FROM hw_settings
-                     UNION SELECT guild_id FROM homework
-                     UNION SELECT guild_id FROM tasks",
+                    // 自分だけのスペース（u + ユーザー ID）はサーバーではないので除く
+                    "SELECT guild_id FROM (
+                        SELECT guild_id FROM hw_settings
+                        UNION SELECT guild_id FROM homework
+                        UNION SELECT guild_id FROM tasks
+                     ) WHERE guild_id NOT GLOB 'u[0-9]*'",
                 )?
                 .query_map([], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
@@ -1210,6 +1228,10 @@ mod tests {
             summary,
             [("G", Some("21:00"), "10"), ("T", Some("21:00"), "300")]
         );
+
+        // 自分だけの宿題は、サーバーのまとめ投稿の対象にならない（チャンネルがあっても）
+        add(&db, "u42", "塾", "2999-01-01 08:30").await;
+        assert_eq!(db.hw_summary_targets().await.unwrap().len(), 2);
 
         // 投稿日を記録すると、設定の行がなくても保存される
         db.hw_set_last_summary_date("T".into(), "2999-01-01".into())

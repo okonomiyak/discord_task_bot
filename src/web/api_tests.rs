@@ -131,6 +131,249 @@ async fn call(
 }
 
 #[tokio::test]
+async fn personal_homework_is_only_for_its_owner() {
+    let state = test_state();
+    let alice = login_as(&state, "1", false).await;
+    let bob = login_as(&state, "2", false).await;
+
+    let (_, me) = call(&state, "GET", "/api/me", Some(&alice), None).await;
+    assert_eq!(
+        me["personal"],
+        json!({ "id": "u1", "name": "自分だけ", "icon_url": null, "can_manage": true })
+    );
+
+    // アリスの自分だけの宿題と、クラスの宿題
+    let (status, mine) = call(
+        &state,
+        "POST",
+        "/api/guilds/u1/homework",
+        Some(&alice),
+        Some(json!({ "subject": "塾", "title": "英単語", "due": "明日" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(mine["personal"], true);
+    assert_eq!(mine["can_delete"], true);
+    let pid = mine["id"].as_i64().unwrap();
+    let (_, shared) = call(
+        &state,
+        "POST",
+        &format!("/api/guilds/{GUILD}/homework"),
+        Some(&alice),
+        Some(json!({ "subject": "数学", "title": "ワーク", "due": "明日" })),
+    )
+    .await;
+    assert_eq!(shared["personal"], false);
+
+    // ボブはアリスのスペースに入れない
+    for (method, path, body) in [
+        (
+            "GET",
+            "/api/guilds/u1/homework?scope=todo".to_string(),
+            None,
+        ),
+        (
+            "POST",
+            "/api/guilds/u1/homework".to_string(),
+            Some(json!({ "subject": "x", "title": "x", "due": "明日" })),
+        ),
+        ("GET", "/api/guilds/u1/subjects".to_string(), None),
+    ] {
+        let (status, _) = call(&state, method, &path, Some(&bob), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    // サーバーの一覧: ふつうはクラスの分だけ、with_personal=1 なら本人の分も
+    let todo = |cookie: String, extra: &'static str| {
+        let state = state.clone();
+        async move {
+            let (_, v) = call(
+                &state,
+                "GET",
+                &format!("/api/guilds/{GUILD}/homework?scope=todo{extra}"),
+                Some(&cookie),
+                None,
+            )
+            .await;
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|h| {
+                    (
+                        h["title"].as_str().unwrap().to_string(),
+                        h["personal"].as_bool().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let titles = |v: Vec<(String, bool)>| v.into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+    assert!(!titles(todo(alice.clone(), "").await).contains(&"英単語".to_string()));
+    let merged = todo(alice.clone(), "&with_personal=1").await;
+    assert!(merged.contains(&("英単語".to_string(), true)));
+    assert!(merged.contains(&("ワーク".to_string(), false)));
+    assert!(!titles(todo(bob.clone(), "&with_personal=1").await).contains(&"英単語".to_string()));
+
+    // サーバーの URL のままでも本人は操作できる。ボブには見つからない
+    let done_url = format!("/api/guilds/{GUILD}/homework/{pid}/done");
+    let (status, _) = call(
+        &state,
+        "POST",
+        &done_url,
+        Some(&bob),
+        Some(json!({ "done": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, hw) = call(
+        &state,
+        "POST",
+        &done_url,
+        Some(&alice),
+        Some(json!({ "done": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hw["done_by_me"], true);
+    let (_, users) = call(
+        &state,
+        "GET",
+        &format!("/api/guilds/{GUILD}/homework/{pid}/done_by"),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(users[0]["id"], "1");
+    let (status, hw) = call(
+        &state,
+        "PATCH",
+        &format!("/api/guilds/u1/homework/{pid}"),
+        Some(&alice),
+        Some(json!({ "title": "英単語 100個" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hw["title"], "英単語 100個");
+
+    // 検索も with_personal=1 で本人の分だけ
+    let search = |cookie: String| {
+        let state = state.clone();
+        async move {
+            let (_, v) = call(
+                &state,
+                "GET",
+                &format!(
+                    "/api/guilds/{GUILD}/search?q=%E8%8B%B1%E5%8D%98%E8%AA%9E&with_personal=1"
+                ),
+                Some(&cookie),
+                None,
+            )
+            .await;
+            v["homework"].as_array().unwrap().len()
+        }
+    };
+    assert_eq!(search(alice.clone()).await, 1);
+    assert_eq!(search(bob.clone()).await, 0);
+
+    // 自分だけのスペースでは、タスク・サーバーの設定は使えない（タスクの一覧は空）
+    let (status, tasks) = call(
+        &state,
+        "GET",
+        "/api/guilds/u1/tasks?scope=open",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tasks, json!([]));
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/api/guilds/u1/tasks",
+        Some(&alice),
+        Some(json!({ "title": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&state, "GET", "/api/guilds/u1/settings", Some(&alice), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // 達成率にクラス平均はない
+    let (_, st) = call(
+        &state,
+        "GET",
+        "/api/guilds/u1/stats?period=all",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(st["class"]["average"], Value::Null);
+    assert_eq!(st["overall"]["done"], 1);
+
+    // 削除できるのは本人だけ
+    let del_url = format!("/api/guilds/{GUILD}/homework/{pid}");
+    let (status, _) = call(&state, "DELETE", &del_url, Some(&bob), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&state, "DELETE", &del_url, Some(&alice), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn my_settings_can_be_viewed_and_changed() {
+    let state = test_state();
+    let alice = login_as(&state, "1", false).await;
+
+    let (status, s) = call(&state, "GET", "/api/me/settings", Some(&alice), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(s["remind_before"], 86400);
+    assert_eq!(s["summary_time"], Value::Null);
+    assert_eq!(s["quiet_days"], json!([]));
+
+    let (status, s) = call(
+        &state,
+        "PATCH",
+        "/api/me/settings",
+        Some(&alice),
+        Some(json!({ "remind_before": 0, "summary_time": "7:30", "quiet_days": [5, 6] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(s["remind_before"], Value::Null);
+    assert_eq!(s["summary_time"], "07:30");
+    assert_eq!(s["quiet_days"], json!([5, 6]));
+
+    for body in [
+        json!({ "quiet_days": [7] }),
+        json!({ "remind_before": 123 }),
+        json!({ "summary_time": "夜" }),
+    ] {
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            "/api/me/settings",
+            Some(&alice),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (_, s) = call(
+        &state,
+        "PATCH",
+        "/api/me/settings",
+        Some(&alice),
+        Some(json!({ "summary_time": "off" })),
+    )
+    .await;
+    assert_eq!(s["summary_time"], Value::Null);
+    assert_eq!(s["quiet_days"], json!([5, 6]));
+
+    // ほかの人の設定は変わらない
+    let bob = login_as(&state, "2", false).await;
+    let (_, s) = call(&state, "GET", "/api/me/settings", Some(&bob), None).await;
+    assert_eq!(s["quiet_days"], json!([]));
+}
+
+#[tokio::test]
 async fn api_tokens_work_like_a_login() {
     let state = test_state();
     let alice = login_as(&state, "1", false).await;
@@ -1205,6 +1448,20 @@ async fn serve_demo() {
     ] {
         call(&state, "POST", &hw, Some(&cookie),
             Some(json!({ "kind": kind, "subject": subject, "title": title, "due": due, "memo": memo }))).await;
+    }
+    // ユーザー 1 の自分だけの宿題・テスト
+    for (kind, subject, title, due) in [
+        ("homework", "塾", "英単語 100個", day(1, "20:00")),
+        ("exam", "塾", "模試", day(6, "09:00")),
+    ] {
+        call(
+            &state,
+            "POST",
+            "/api/guilds/u1/homework",
+            Some(&cookie),
+            Some(json!({ "kind": kind, "subject": subject, "title": title, "due": due })),
+        )
+        .await;
     }
     let bob = "sid=sid-2";
     call(

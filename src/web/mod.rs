@@ -196,8 +196,20 @@ pub struct Auth {
     pub username: String,
     pub avatar: Option<String>,
     pub guilds: Vec<WebGuild>,
+    /// 自分だけのスペース（本人だけが見られる、自分だけの宿題・テストの置き場所）
+    pub personal: WebGuild,
     /// API トークンで認証した（トークンの発行・削除はブラウザからだけにする）
     pub via_token: bool,
+}
+
+/// 自分だけのスペースを、サーバーと同じ形で扱う
+fn personal_guild(user_id: &str) -> WebGuild {
+    WebGuild {
+        id: crate::models::personal_space(user_id),
+        name: crate::models::PERSONAL_NAME.to_string(),
+        icon: None,
+        can_manage: true,
+    }
 }
 
 /// API トークンの先頭に付ける文字（見分けやすくするため）
@@ -227,8 +239,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 impl Auth {
-    /// アクセスできるサーバーか確認する（ログイン時に入っていて、今もボットがいる）
+    /// アクセスできるサーバーか確認する（ログイン時に入っていて、今もボットがいる）。
+    /// 自分だけのスペースは本人だけがアクセスできる
     pub fn guild(&self, state: &AppState, guild_id: &str) -> Result<&WebGuild, ApiError> {
+        if guild_id == self.personal.id {
+            return Ok(&self.personal);
+        }
         self.guilds
             .iter()
             .find(|g| g.id == guild_id)
@@ -260,6 +276,7 @@ impl FromRequestParts<AppState> for Auth {
                 }
             }
             return Ok(Self {
+                personal: personal_guild(&token.user_id),
                 user_id: token.user_id,
                 username: token.username,
                 avatar: token.avatar,
@@ -274,6 +291,7 @@ impl FromRequestParts<AppState> for Auth {
             .await?
             .ok_or_else(ApiError::unauthorized)?;
         Ok(Self {
+            personal: personal_guild(&session.user_id),
             user_id: session.user_id,
             username: session.username,
             avatar: session.avatar,
