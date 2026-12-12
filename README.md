@@ -133,7 +133,8 @@ cargo run --release
 
 #### 常駐させる場合（systemd の例）
 
-`/etc/systemd/system/discord-task-bot.service`:
+`/etc/systemd/system/task-bot.service`（サービス名 `task-bot` の例。好きな名前でよいですが、
+自動デプロイの変数 `BOT_SERVICE`（省略時 `task-bot`）と同じにしてください）:
 
 ```ini
 [Unit]
@@ -155,21 +156,23 @@ WantedBy=multi-user.target
 ```bash
 cargo build --release                       # ログインしたターミナルでビルド
 sudo systemctl daemon-reload
-sudo systemctl enable --now discord-task-bot
-journalctl -u discord-task-bot -f           # ログ確認
+sudo systemctl enable --now task-bot
+journalctl -u task-bot -f                   # ログ確認
 ```
 
-更新するとき:
+更新するとき（下の自動デプロイを設定していれば、master にマージするだけで自動で行われます）:
 
 ```bash
-git pull && cargo build --release && sudo systemctl restart discord-task-bot
+git pull && cargo build --release && sudo systemctl restart task-bot
 ```
+
+サービス名を忘れたときは `systemctl list-units --type=service | grep -i bot` で探せます。
 
 `ExecStart` に `start.sh` を指定することもできます。その場合は `~/.cargo/bin` の cargo を探してビルドし、
 ビルドできなければビルド済みのボットをそのまま起動します。
 
 起動に何度も失敗して「start request repeated too quickly」で止まったときは、原因を直してから
-`sudo systemctl reset-failed discord-task-bot && sudo systemctl start discord-task-bot` で再開できます。
+`sudo systemctl reset-failed task-bot && sudo systemctl start task-bot` で再開できます。
 
 `.env` と `tasks.db` は `WorkingDirectory` から読み書きされます。
 
