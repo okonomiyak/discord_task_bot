@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDateTime, Timelike, Utc};
 use poise::serenity_prelude::{
-    ChannelId, Colour, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, CreateMessage, Http,
-    MessageFlags, RoleId, UserId,
+    self as serenity, ChannelId, Colour, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
+    CreateMessage, Http, HttpError, MessageFlags, RoleId, UserId,
 };
 
 use crate::{
@@ -23,6 +23,9 @@ const SUMMARY_GRACE_MINUTES: i64 = 30;
 const SUMMARY_DAYS: i64 = 7;
 /// まとめ投稿に載せるテストの期間（日）
 const SUMMARY_EXAM_DAYS: i64 = 14;
+
+/// 送信済みの記録で、チャンネルへの通知を表す宛先（DM はユーザー ID）
+const CHANNEL_TARGET: &str = "channel";
 
 /// 期限前の通知は、夜 QUIET_START 時より遅く・朝 QUIET_END 時より早くは送らない
 const QUIET_START: u32 = 22;
@@ -72,6 +75,41 @@ fn should_notify(
         return false;
     }
     !(skip_if_registered_late && created_at >= notify_at.timestamp())
+}
+
+/// 次のチェックで再送してよい送信エラーか
+///
+/// Discord に届いていないと分かるもの（DNS・接続の失敗、サーバー側の 5xx）だけ再送する。
+/// DM 拒否や権限不足は何度送っても失敗するし、タイムアウトは届いていて二重投稿になりうるので再送しない
+fn is_retryable(err: &serenity::Error) -> bool {
+    match err {
+        serenity::Error::Http(HttpError::Request(e)) => e.is_connect(),
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(r)) => r.status_code.is_server_error(),
+        _ => false,
+    }
+}
+
+/// 同じ宛先に1通で送る宿題と、その送信済みの記録（宿題 ID・何秒前の通知か）
+#[derive(Default)]
+struct Batch {
+    list: Vec<Homework>,
+    claims: Vec<(i64, i64)>,
+}
+
+impl Batch {
+    fn push(&mut self, hw: &Homework, remind_before: i64) {
+        self.claims.push((hw.id, remind_before));
+        self.list.push(hw.clone());
+    }
+
+    /// 送信済みの記録を取り消して、次のチェックで再送されるようにする
+    async fn release(self, db: &Database, target: &str) -> Result<(), Error> {
+        for (id, secs) in self.claims {
+            db.hw_release_notification(id, target.to_string(), secs)
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 fn reminder_line(hw: &Homework) -> String {
@@ -201,8 +239,8 @@ pub async fn check_reminders(
     let mut settings: HashMap<String, HwSettings> = HashMap::new();
     let mut subscribers: HashMap<String, Vec<(String, i64)>> = HashMap::new();
     // 1回のチェックで同じ宛先への通知は1通にまとめる
-    let mut channel_msgs: BTreeMap<(String, String), Vec<Homework>> = BTreeMap::new();
-    let mut dm_msgs: BTreeMap<String, Vec<Homework>> = BTreeMap::new();
+    let mut channel_msgs: BTreeMap<(String, String), Batch> = BTreeMap::new();
+    let mut dm_msgs: BTreeMap<String, Batch> = BTreeMap::new();
 
     for hw in &candidates {
         let Some(due) = due_to_utc(&hw.due_date) else {
@@ -217,7 +255,7 @@ pub async fn check_reminders(
         if let Some(secs) = s.remind_before
             && should_notify(due, secs, hw.created_at, now, true)
             && db
-                .hw_claim_notification(hw.id, "channel".to_string(), secs)
+                .hw_claim_notification(hw.id, CHANNEL_TARGET.to_string(), secs)
                 .await?
         {
             let channel = s
@@ -227,7 +265,7 @@ pub async fn check_reminders(
             channel_msgs
                 .entry((channel, hw.guild_id.clone()))
                 .or_default()
-                .push(hw.clone());
+                .push(hw, secs);
         }
 
         if !subscribers.contains_key(&hw.guild_id) {
@@ -242,19 +280,20 @@ pub async fn check_reminders(
                 .hw_claim_notification(hw.id, user_id.clone(), *secs)
                 .await?
             {
-                dm_msgs.entry(user_id.clone()).or_default().push(hw.clone());
+                dm_msgs.entry(user_id.clone()).or_default().push(hw, *secs);
             }
         }
     }
 
-    // 送信に失敗しても再送はしない（DM 拒否などで毎分エラーになり続けるのを防ぐ）
-    for ((channel, guild_id), list) in channel_msgs {
+    // 接続の失敗などで送れなかったものは、期限が来るまで次のチェックで再送する。
+    // DM 拒否などは再送しない（毎分エラーになり続けるのを防ぐ）
+    for ((channel, guild_id), batch) in channel_msgs {
         // Web から登録した宿題は投稿先が決まっていないことがある（"0"）
         let Some(id) = channel.parse::<u64>().ok().filter(|id| *id > 0) else {
             continue;
         };
         let msg = reminder_message(
-            &list,
+            &batch.list,
             "📚 **宿題・テストが近づいています**",
             "宿題は終わったらボタンか `/hw done` で記録しよう！",
             settings.get(&guild_id),
@@ -262,14 +301,17 @@ pub async fn check_reminders(
         );
         if let Err(e) = ChannelId::new(id).send_message(http, msg).await {
             eprintln!("宿題通知の送信エラー (channel {}): {:?}", channel, e);
+            if is_retryable(&e) {
+                batch.release(db, CHANNEL_TARGET).await?;
+            }
         }
     }
-    for (user, list) in dm_msgs {
+    for (user, batch) in dm_msgs {
         let Some(id) = user.parse::<u64>().ok().filter(|id| *id > 0) else {
             continue;
         };
         let msg = reminder_message(
-            &list,
+            &batch.list,
             "📚 **まだ完了になっていない宿題・近づいているテストがあります**",
             "DM 通知の変更は `/hw notify` でできます。",
             None,
@@ -277,6 +319,9 @@ pub async fn check_reminders(
         );
         if let Err(e) = UserId::new(id).direct_message(http, msg).await {
             eprintln!("宿題 DM の送信エラー (user {}): {:?}", user, e);
+            if is_retryable(&e) {
+                batch.release(db, &user).await?;
+            }
         }
     }
 
@@ -325,7 +370,7 @@ pub async fn check_summaries(
         }
 
         // 先に記録して二重投稿を防ぐ
-        db.hw_set_last_summary_date(s.guild_id.clone(), today_str.clone())
+        db.hw_set_last_summary_date(s.guild_id.clone(), Some(today_str.clone()))
             .await?;
 
         let homework = db
@@ -367,6 +412,11 @@ pub async fn check_summaries(
         }
         if let Err(e) = ChannelId::new(channel).send_message(http, msg).await {
             eprintln!("まとめ投稿の送信エラー (guild {}): {:?}", s.guild_id, e);
+            // 投稿時刻から SUMMARY_GRACE_MINUTES 分までは次のチェックで再送する
+            if is_retryable(&e) {
+                db.hw_set_last_summary_date(s.guild_id.clone(), s.last_summary_date.clone())
+                    .await?;
+            }
         }
     }
     Ok(())
@@ -789,5 +839,155 @@ mod tests {
         let value = join_lines(&lines);
         assert!(value.chars().count() <= 1024);
         assert!(value.contains("…ほか"));
+    }
+
+    /// Discord の代わりに、決めたステータスを返して投稿の回数を数えるサーバー
+    async fn fake_discord(
+        listener: tokio::net::TcpListener,
+        status: u16,
+    ) -> (
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{Json, http::StatusCode, http::Uri};
+        let posts = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = Arc::clone(&posts);
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let seen = Arc::clone(&seen);
+            async move {
+                // DM は先にチャンネルを開いてから投稿する
+                if uri.path().ends_with("/users/@me/channels") {
+                    let dm = serde_json::json!({
+                        "id": "77", "type": 1,
+                        "recipients": [{"id": "7", "username": "u", "discriminator": "0", "avatar": null}],
+                    });
+                    return (StatusCode::OK, Json(dm));
+                }
+                seen.lock().unwrap().push(uri.path().to_string());
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    Json(serde_json::json!({"code": 0, "message": "test"})),
+                )
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (posts, server)
+    }
+
+    struct Fixture {
+        db: Database,
+        http: Arc<Http>,
+        addr: std::net::SocketAddr,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.path).ok();
+        }
+    }
+
+    impl Fixture {
+        /// チャンネル通知・DM・まとめ投稿がどれも送る時刻になっている状態
+        async fn new(name: &str) -> (Self, tokio::net::TcpListener) {
+            const WEEK: i64 = 7 * 24 * 3600;
+            let path =
+                std::env::temp_dir().join(format!("task_bot_{name}_{}.db", std::process::id()));
+            std::fs::remove_file(&path).ok();
+            let db = Database::new(path.to_str().unwrap()).unwrap();
+            db.init().unwrap();
+            let due = (local_now() + Duration::days(3)).format(DUE_FORMAT);
+            db.hw_add(crate::models::NewHomework {
+                kind: HwKind::Homework,
+                guild_id: "1".into(),
+                channel_id: "10".into(),
+                created_by: "1".into(),
+                subject: "数学".into(),
+                title: "ワーク".into(),
+                description: None,
+                due_date: due.to_string(),
+                repeat_id: None,
+            })
+            .await
+            .unwrap();
+            db.hw_set_dm("1".into(), "7".into(), Some(WEEK))
+                .await
+                .unwrap();
+            // 通知時刻より前に登録されたことにする
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("UPDATE homework SET created_at = 0", [])
+                .unwrap();
+            let patch = crate::models::HwSettingsPatch {
+                remind_before: Some(Some(WEEK)),
+                summary_time: Some(Some(local_now().format("%H:%M").to_string())),
+                ..Default::default()
+            };
+            db.hw_update_settings("1".into(), patch).await.unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let http = serenity::HttpBuilder::new("test")
+                .proxy(format!("http://{addr}"))
+                .ratelimiter_disabled(true)
+                .build();
+            let fixture = Self {
+                db,
+                http: Arc::new(http),
+                addr,
+                path,
+            };
+            (fixture, listener)
+        }
+
+        async fn check(&self) {
+            check_reminders(&self.db, &self.http, None).await.unwrap();
+            check_summaries(&self.db, &self.http, None).await.unwrap();
+        }
+    }
+
+    /// チャンネル通知とまとめ投稿（10）が2通、DM（77）が1通
+    fn assert_all_sent_once(posts: &std::sync::Mutex<Vec<String>>) {
+        let posts = posts.lock().unwrap();
+        let count = |channel: &str| posts.iter().filter(|p| p.contains(channel)).count();
+        assert_eq!(count("/channels/10/messages"), 2, "{posts:?}");
+        assert_eq!(count("/channels/77/messages"), 1, "{posts:?}");
+        assert_eq!(posts.len(), 3, "{posts:?}");
+    }
+
+    #[tokio::test]
+    async fn connection_failure_is_resent_once_after_recovery() {
+        let (f, listener) = Fixture::new("connect").await;
+        drop(listener); // つながらない状態
+        f.check().await;
+        f.check().await;
+
+        let listener = tokio::net::TcpListener::bind(f.addr).await.unwrap();
+        let (posts, server) = fake_discord(listener, 200).await;
+        f.check().await;
+        f.check().await;
+        assert_all_sent_once(&posts);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejected_messages_are_not_resent() {
+        let (f, listener) = Fixture::new("rejected").await;
+        let (posts, server) = fake_discord(listener, 403).await;
+        f.check().await;
+        f.check().await;
+        assert_all_sent_once(&posts);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn server_errors_are_resent() {
+        let (f, listener) = Fixture::new("server_error").await;
+        let (posts, server) = fake_discord(listener, 503).await;
+        f.check().await;
+        let first = posts.lock().unwrap().len();
+        assert!(first >= 3);
+        f.check().await;
+        assert_eq!(posts.lock().unwrap().len(), first * 2);
+        server.abort();
     }
 }

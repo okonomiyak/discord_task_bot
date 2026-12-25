@@ -439,13 +439,13 @@ impl Database {
     pub async fn hw_set_last_summary_date(
         &self,
         guild_id: String,
-        date: String,
+        date: Option<String>,
     ) -> Result<(), crate::Error> {
         self.call(move |conn| {
             // 設定の行がまだないサーバーもあるので、読み込んでから保存する
             let tx = conn.transaction()?;
             let mut s = settings(&tx, &guild_id)?;
-            s.last_summary_date = Some(date);
+            s.last_summary_date = date;
             save_settings(&tx, &s)?;
             tx.commit()?;
             Ok(())
@@ -664,6 +664,23 @@ impl Database {
                 params![homework_id, target, remind_before],
             )?;
             Ok(inserted > 0)
+        })
+        .await
+    }
+
+    /// 送信済みの記録を取り消す（送れなかった通知を次のチェックで再送するため）
+    pub async fn hw_release_notification(
+        &self,
+        homework_id: i64,
+        target: String,
+        remind_before: i64,
+    ) -> Result<(), crate::Error> {
+        self.call(move |conn| {
+            conn.execute(
+                "DELETE FROM hw_sent WHERE homework_id = ?1 AND target = ?2 AND remind_before = ?3",
+                params![homework_id, target, remind_before],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -1212,7 +1229,7 @@ mod tests {
         );
 
         // 投稿日を記録すると、設定の行がなくても保存される
-        db.hw_set_last_summary_date("T".into(), "2999-01-01".into())
+        db.hw_set_last_summary_date("T".into(), Some("2999-01-01".into()))
             .await
             .unwrap();
         let s = db.hw_settings("T".into()).await.unwrap();
