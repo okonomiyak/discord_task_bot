@@ -2,6 +2,8 @@ mod commands;
 mod db;
 mod gcal;
 mod hw_notify;
+mod members;
+mod mine;
 mod models;
 mod reminder;
 mod share;
@@ -18,10 +20,65 @@ pub struct Data {
     pub db: db::Database,
     /// Web ダッシュボードの URL（WEB_BASE_URL、無効なら None）。「Web で開く」ボタンに使う
     pub web_url: Option<String>,
+    /// ユーザーがどのサーバーに入っているか（DM で自分のやることをまとめるのに使う）
+    pub members: members::Members,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Context<'a> = poise::Context<'a, Data, Error>;
+
+/// グローバルに登録するコマンド。/task はサーバーだけ、それ以外はサーバー・ボットとの DM でも使え、
+/// user_install なら自分のアカウントに追加（ユーザーインストール）してどこでも使える。
+/// dm_only は GUILD_ID のサーバーに別に登録しているとき（サーバーでは使えない設定にする）
+fn global_commands(
+    commands: &[poise::Command<Data, Error>],
+    dm_only: bool,
+    user_install: bool,
+) -> Vec<serenity::CreateCommand> {
+    use serenity::{InstallationContext as Install, InteractionContext as Where};
+    commands
+        .iter()
+        .filter_map(|c| {
+            let builder = c.create_as_slash_command()?;
+            if c.name == "task" {
+                return (!dm_only).then(|| {
+                    builder
+                        .integration_types(vec![Install::Guild])
+                        .contexts(vec![Where::Guild])
+                });
+            }
+            let mut installs = vec![Install::Guild];
+            let mut wheres = vec![Where::BotDm];
+            if user_install {
+                installs.push(Install::User);
+                wheres.push(Where::PrivateChannel);
+            }
+            if !dm_only {
+                wheres.insert(0, Where::Guild);
+            }
+            Some(builder.integration_types(installs).contexts(wheres))
+        })
+        .collect()
+}
+
+/// コマンドをグローバルに登録する。アプリで「ユーザーインストール」がオフなどで失敗したら、
+/// サーバーとボットとの DM だけで登録し直す
+async fn register_global(
+    ctx: &serenity::Context,
+    commands: &[poise::Command<Data, Error>],
+    dm_only: bool,
+) -> Result<(), Error> {
+    let full = global_commands(commands, dm_only, true);
+    if let Err(e) = serenity::Command::set_global_commands(ctx, full).await {
+        eprintln!(
+            "自分のアカウントに追加して使う設定でのコマンド登録に失敗したので、サーバーとボットとの DM だけで登録します: {e}\n\
+             （Discord Developer Portal → Installation → Installation Contexts で User Install をオンにすると使えるようになります）"
+        );
+        serenity::Command::set_global_commands(ctx, global_commands(commands, dm_only, false))
+            .await?;
+    }
+    Ok(())
+}
 
 /// 同じ DB を使うボットが既に動いていないか確認し、ロックを取る。
 /// 返したファイルを保持している間ロックが続き、プロセス終了で自動的に解放される
@@ -149,7 +206,6 @@ async fn main() {
                     let guild_id = guild_id_str
                         .parse::<u64>()
                         .expect("GUILD_ID が無効な数値です");
-                    poise::builtins::register_globally::<Data, Error>(ctx, &[]).await?;
                     poise::builtins::register_in_guild(
                         ctx,
                         commands,
@@ -157,13 +213,18 @@ async fn main() {
                     )
                     .await?;
                     println!("コマンドをギルド {} に登録しました（即時反映）", guild_id);
+                    // DM・自分のアカウントに追加して使う分は、グローバルに「サーバー以外」で登録する
+                    // （GUILD_ID のサーバーで同じコマンドが二重に出ないように）
+                    register_global(ctx, commands, true).await?;
+                    println!("DM 用のコマンドをグローバルに登録しました");
                 } else {
-                    poise::builtins::register_globally(ctx, commands).await?;
+                    register_global(ctx, commands, false).await?;
                     println!("コマンドをグローバルに登録しました（反映まで最大1時間）");
                 }
                 Ok(Data {
                     db: database,
                     web_url,
+                    members: members::Members::new(ctx.http.clone(), ctx.cache.clone()),
                 })
             })
         })
@@ -180,6 +241,7 @@ async fn main() {
     tokio::spawn(reminder::run(
         db_for_reminder,
         Arc::clone(&client.http),
+        Arc::clone(&client.cache),
         web_url_for_reminder,
     ));
 
@@ -205,6 +267,48 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_are_usable_in_dms_and_user_installs() {
+        let commands = vec![
+            commands::task(),
+            commands::hw(),
+            commands::web(),
+            commands::now(),
+            commands::help(),
+        ];
+        // (名前, integration_types, contexts)
+        let summarize = |list: Vec<serenity::CreateCommand>| -> Vec<(String, String, String)> {
+            list.into_iter()
+                .map(|c| {
+                    let v = serde_json::to_value(c).unwrap();
+                    (
+                        v["name"].as_str().unwrap().to_string(),
+                        v["integration_types"].to_string(),
+                        v["contexts"].to_string(),
+                    )
+                })
+                .collect()
+        };
+        let row = |name: &str, i: &str, c: &str| (name.to_string(), i.to_string(), c.to_string());
+
+        // ふつう: /task はサーバーだけ、ほかはサーバー・DM・ユーザーインストール
+        let full = summarize(global_commands(&commands, false, true));
+        assert_eq!(full[0], row("task", "[0]", "[0]"));
+        assert_eq!(full[1], row("hw", "[0,1]", "[0,1,2]"));
+        assert_eq!(full.len(), 5);
+
+        // GUILD_ID のときは、サーバー以外だけ（/task は登録しない）
+        let dm_only = summarize(global_commands(&commands, true, true));
+        assert_eq!(dm_only[0], row("hw", "[0,1]", "[1,2]"));
+        assert_eq!(dm_only.len(), 4);
+
+        // ユーザーインストールが使えないとき
+        let no_user = summarize(global_commands(&commands, false, false));
+        assert_eq!(no_user[1], row("hw", "[0]", "[0,1]"));
+        let no_user_dm = summarize(global_commands(&commands, true, false));
+        assert_eq!(no_user_dm[0], row("hw", "[0]", "[1]"));
+    }
 
     #[test]
     fn second_instance_is_rejected() {

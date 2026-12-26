@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Duration, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use poise::serenity_prelude::{
     self as serenity, ChannelId, Colour, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
     CreateMessage, Http, HttpError, MessageFlags, RoleId, UserId,
@@ -11,7 +11,9 @@ use crate::{
     Error,
     commands::{WebTab, done_buttons, web_button},
     db::Database,
-    models::{Homework, HwKind, HwQuery, HwSettings, Task, WEEKDAYS_JA, mentions},
+    members::Members,
+    mine::{self, MineItem},
+    models::{Homework, HwKind, HwQuery, HwSettings, Task, UserSettings, WEEKDAYS_JA, mentions},
     time::{DUE_FORMAT, due_to_utc, local_now, local_to_utc, next_weekly, parse_time, timezone},
 };
 
@@ -110,6 +112,75 @@ impl Batch {
         }
         Ok(())
     }
+}
+
+/// その日が通知しない曜日か（quiet_days のビット: 月曜 = 1 << 0 … 日曜 = 1 << 6）
+fn is_quiet_day(quiet_days: u8, date: NaiveDate) -> bool {
+    quiet_days & (1 << date.weekday().num_days_from_monday()) != 0
+}
+
+/// t 以降で最初の「DM を送ってよい時刻」（7:00〜22:00、通知しない曜日以外）
+fn next_allowed(t: DateTime<Utc>, quiet_days: u8) -> Option<DateTime<Utc>> {
+    let tz = timezone();
+    let at = |date: NaiveDate, h: u32| date.and_hms_opt(h, 0, 0).and_then(|t| local_to_utc(t, tz));
+    let mut day = t.with_timezone(&tz).date_naive();
+    for i in 0..8 {
+        if !is_quiet_day(quiet_days, day) {
+            let (start, end) = (at(day, QUIET_END)?, at(day, QUIET_START)?);
+            if i > 0 {
+                return Some(start);
+            }
+            if t <= end {
+                return Some(t.max(start));
+            }
+        }
+        day = day.succ_opt()?;
+    }
+    None
+}
+
+/// DM で知らせる時刻（期限までに送れなければ None）
+///
+/// - 夜中は notify_time と同じようにずらす（22 時台 → 22:00、0〜7 時 → 7:00）
+/// - 通知しない曜日に当たるときは、その前の通知する日の 22:00 に早める
+/// - その時刻より後に登録されたものは、登録後の最初の「送ってよい時刻」に送る
+pub fn dm_send_time(
+    due: DateTime<Utc>,
+    remind_before: i64,
+    created_at: i64,
+    quiet_days: u8,
+) -> Option<DateTime<Utc>> {
+    let tz = timezone();
+    let mut at = notify_time(due, remind_before);
+    let day = at.with_timezone(&tz).date_naive();
+    if is_quiet_day(quiet_days, day) {
+        let mut prev = day;
+        let mut found = None;
+        for _ in 0..7 {
+            prev = prev.pred_opt()?;
+            if !is_quiet_day(quiet_days, prev) {
+                found = Some(prev);
+                break;
+            }
+        }
+        at = local_to_utc(found?.and_hms_opt(QUIET_START, 0, 0)?, tz)?;
+    }
+    let created = DateTime::from_timestamp(created_at, 0)?;
+    if created > at {
+        at = next_allowed(created, quiet_days)?;
+    }
+    (at < due).then_some(at)
+}
+
+/// 今 DM で知らせるべきか
+fn dm_due(
+    due: DateTime<Utc>,
+    remind_before: i64,
+    created_at: i64,
+    now: DateTime<Utc>,
+    quiet_days: u8,
+) -> bool {
+    dm_send_time(due, remind_before, created_at, quiet_days).is_some_and(|t| now >= t && now < due)
 }
 
 fn reminder_line(hw: &Homework) -> String {
@@ -237,6 +308,7 @@ pub async fn check_reminders(
     }
 
     let mut settings: HashMap<String, HwSettings> = HashMap::new();
+    let mut users: HashMap<String, UserSettings> = HashMap::new();
     let mut subscribers: HashMap<String, Vec<(String, i64)>> = HashMap::new();
     // 1回のチェックで同じ宛先への通知は1通にまとめる
     let mut channel_msgs: BTreeMap<(String, String), Batch> = BTreeMap::new();
@@ -246,6 +318,24 @@ pub async fn check_reminders(
         let Some(due) = due_to_utc(&hw.due_date) else {
             continue;
         };
+
+        // 自分だけの宿題・テストは、持ち主に DM で知らせるだけ（チャンネルには出さない）
+        if let Some(owner) = hw.owner() {
+            let owner = owner.to_string();
+            if !users.contains_key(&owner) {
+                let u = db.user_settings(owner.clone()).await?;
+                users.insert(owner.clone(), u);
+            }
+            let u = &users[&owner];
+            if let Some(secs) = u.remind_before
+                && !hw.is_done_by(&owner)
+                && dm_due(due, secs, hw.created_at, now, u.quiet_days)
+                && db.hw_claim_notification(hw.id, owner.clone(), secs).await?
+            {
+                dm_msgs.entry(owner).or_default().push(hw, secs);
+            }
+            continue;
+        }
 
         if !settings.contains_key(&hw.guild_id) {
             let s = db.hw_settings(hw.guild_id.clone()).await?;
@@ -273,7 +363,12 @@ pub async fn check_reminders(
             subscribers.insert(hw.guild_id.clone(), subs);
         }
         for (user_id, secs) in &subscribers[&hw.guild_id] {
-            if hw.is_done_by(user_id) || !should_notify(due, *secs, hw.created_at, now, false) {
+            if !users.contains_key(user_id) {
+                let u = db.user_settings(user_id.clone()).await?;
+                users.insert(user_id.clone(), u);
+            }
+            let quiet_days = users[user_id].quiet_days;
+            if hw.is_done_by(user_id) || !dm_due(due, *secs, hw.created_at, now, quiet_days) {
                 continue;
             }
             if db
@@ -313,7 +408,7 @@ pub async fn check_reminders(
         let msg = reminder_message(
             &batch.list,
             "📚 **まだ完了になっていない宿題・近づいているテストがあります**",
-            "DM 通知の変更は `/hw notify` でできます。",
+            "通知の変更: サーバーの宿題は `/hw notify`、自分だけの宿題と通知しない曜日は `/hw me`",
             None,
             web,
         );
@@ -420,6 +515,170 @@ pub async fn check_summaries(
         }
     }
     Ok(())
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 毎日のまとめ（DM、個人の設定）
+// ────────────────────────────────────────────────────────────────────────────
+
+/// 個人の設定で「毎日のまとめを DM で」にしている人へ、その人のやることを送る。
+/// 自分だけの宿題・テストと、入っているサーバーのまだ終わっていない宿題・近いテスト。
+/// 載せるものがない日と、通知しない曜日は送らない
+pub async fn check_personal_summaries(
+    db: &Database,
+    http: &Arc<Http>,
+    members: &Members,
+    web: Option<&str>,
+) -> Result<(), Error> {
+    let now = local_now();
+    let today = now.date();
+    let today_str = today.format("%Y-%m-%d").to_string();
+    let days_later = |days: i64| {
+        (today + Duration::days(days + 1))
+            .and_hms_opt(0, 0, 0)
+            .unwrap_or(now)
+            .format(DUE_FORMAT)
+            .to_string()
+    };
+
+    for u in db.user_summary_targets().await? {
+        let Some(time) = u.summary_time.as_deref().and_then(parse_time) else {
+            continue;
+        };
+        if u.last_summary_date.as_deref() == Some(today_str.as_str()) {
+            continue;
+        }
+        let at = today.and_time(time);
+        if now < at || now >= at + Duration::minutes(SUMMARY_GRACE_MINUTES) {
+            continue;
+        }
+        if u.is_quiet(today.weekday().num_days_from_monday()) {
+            continue;
+        }
+        let Some(uid) = u.user_id.parse::<u64>().ok().filter(|id| *id > 0) else {
+            continue;
+        };
+        // 先に記録して二重送信を防ぐ
+        db.user_set_last_summary_date(u.user_id.clone(), Some(today_str.clone()))
+            .await?;
+
+        let homework = mine::collect(
+            db,
+            members,
+            &u.user_id,
+            HwQuery {
+                kind: Some(HwKind::Homework),
+                due_from: Some(now.format(DUE_FORMAT).to_string()),
+                due_until: Some(days_later(SUMMARY_DAYS)),
+                not_done_by: Some(u.user_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let exams = mine::collect(
+            db,
+            members,
+            &u.user_id,
+            HwQuery {
+                kind: Some(HwKind::Exam),
+                due_from: Some(now.format(DUE_FORMAT).to_string()),
+                due_until: Some(days_later(SUMMARY_EXAM_DAYS)),
+                ..Default::default()
+            },
+        )
+        .await?;
+        if homework.is_empty() && exams.is_empty() {
+            continue;
+        }
+
+        let buttons: Vec<Homework> = homework.iter().map(|(hw, _)| hw.clone()).collect();
+        let msg = CreateMessage::new()
+            .embed(personal_summary_embed(&homework, &exams, now))
+            .components(done_buttons(
+                &buttons,
+                true,
+                web_button(web, None, WebTab::Todo),
+            ))
+            .allowed_mentions(CreateAllowedMentions::new());
+        if let Err(e) = UserId::new(uid).direct_message(http, msg).await {
+            eprintln!("まとめ DM の送信エラー (user {}): {:?}", u.user_id, e);
+            // 送る時刻から SUMMARY_GRACE_MINUTES 分までは次のチェックで再送する
+            if is_retryable(&e) {
+                db.user_set_last_summary_date(u.user_id.clone(), u.last_summary_date.clone())
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// DM のまとめ・やること一覧の 1 行（どこのものかを最後に付ける）
+pub fn mine_line(hw: &Homework, source: Option<&str>) -> String {
+    let unix = due_to_utc(&hw.due_date).map(|d| d.timestamp()).unwrap_or(0);
+    format!(
+        "`#{}` {}{}｜{} — <t:{unix}:f>（<t:{unix}:R>）・{}",
+        hw.id,
+        if hw.kind == HwKind::Exam { "📝 " } else { "" },
+        hw.subject,
+        hw.title,
+        source.unwrap_or("🔒 自分だけ")
+    )
+}
+
+fn personal_summary_embed(
+    homework: &[MineItem],
+    exams: &[MineItem],
+    now: NaiveDateTime,
+) -> CreateEmbed {
+    let today = now.date();
+    let title = format!(
+        "📅 あなたの今日のまとめ（{}/{} {}）",
+        today.month(),
+        today.day(),
+        WEEKDAYS_JA[today.weekday().num_days_from_monday() as usize]
+    );
+    let mut embed = CreateEmbed::new().title(title).colour(Colour(0x5865F2));
+    let today_str = today.format("%Y-%m-%d").to_string();
+    let tomorrow_str = today
+        .succ_opt()
+        .unwrap_or(today)
+        .format("%Y-%m-%d")
+        .to_string();
+    let mut groups: [(&str, Vec<String>); 3] = [
+        ("🔴 今日まで", vec![]),
+        ("🟡 明日まで", vec![]),
+        ("🟢 1週間以内", vec![]),
+    ];
+    for (hw, source) in homework {
+        let date = hw.due_date.get(..10).unwrap_or("");
+        let idx = if date == today_str {
+            0
+        } else if date == tomorrow_str {
+            1
+        } else {
+            2
+        };
+        groups[idx].1.push(mine_line(hw, source.as_deref()));
+    }
+    for (name, lines) in groups {
+        if !lines.is_empty() {
+            embed = embed.field(name, join_lines(&lines), false);
+        }
+    }
+    if !exams.is_empty() {
+        let lines: Vec<String> = exams
+            .iter()
+            .map(|(hw, source)| mine_line(hw, source.as_deref()))
+            .collect();
+        embed = embed.field(
+            format!("📝 テスト（{}日以内）", SUMMARY_EXAM_DAYS),
+            join_lines(&lines),
+            false,
+        );
+    }
+    embed.footer(CreateEmbedFooter::new(
+        "まだ終わっていないものだけ / ボタンで完了にできます / 時刻・通知しない曜日の変更は /hw me",
+    ))
 }
 
 /// フィールドの上限（1024文字）を超えないように行をまとめる
@@ -612,6 +871,94 @@ mod tests {
             created_late,
             jst("2025-10-09 22:31"),
             true
+        ));
+    }
+
+    #[test]
+    fn dm_avoids_quiet_days_and_late_hours() {
+        let hour = 3600;
+        let day = 24 * hour;
+        let weekend: u8 = (1 << 5) | (1 << 6);
+        let long_ago = jst("2025-10-01 00:00").timestamp();
+        // 2025-10-10 は金曜。通知しない曜日がなければ notify_time と同じ
+        assert_eq!(
+            dm_send_time(jst("2025-10-13 08:30"), day, long_ago, 0),
+            Some(jst("2025-10-12 08:30"))
+        );
+        // 土日は送らない: 月曜 8:30 締め切りの「1日前」（日曜）→ 金曜の 22:00
+        assert_eq!(
+            dm_send_time(jst("2025-10-13 08:30"), day, long_ago, weekend),
+            Some(jst("2025-10-10 22:00"))
+        );
+        // 日曜 23:59 締め切りの「1日前」（土曜 22:00）→ 金曜の 22:00
+        assert_eq!(
+            dm_send_time(jst("2025-10-12 23:59"), day, long_ago, weekend),
+            Some(jst("2025-10-10 22:00"))
+        );
+        // 毎日送らない設定なら送らない
+        assert_eq!(
+            dm_send_time(jst("2025-10-13 08:30"), day, long_ago, 0x7f),
+            None
+        );
+
+        // 予定より後に登録されたら、登録後の最初の「送ってよい時刻」
+        // 水曜 23:30 に登録、木曜 8:30 締め切り → 木曜 7:00（夜中には送らない）
+        assert_eq!(
+            dm_send_time(
+                jst("2025-10-09 08:30"),
+                day,
+                jst("2025-10-08 23:30").timestamp(),
+                0
+            ),
+            Some(jst("2025-10-09 07:00"))
+        );
+        // 昼に登録したらすぐ
+        assert_eq!(
+            dm_send_time(
+                jst("2025-10-09 08:30"),
+                day,
+                jst("2025-10-08 15:00").timestamp(),
+                0
+            ),
+            Some(jst("2025-10-08 15:00"))
+        );
+        // 土曜に登録、月曜 8:30 締め切り（土日は送らない）→ 月曜 7:00
+        assert_eq!(
+            dm_send_time(
+                jst("2025-10-13 08:30"),
+                day,
+                jst("2025-10-11 10:00").timestamp(),
+                weekend
+            ),
+            Some(jst("2025-10-13 07:00"))
+        );
+        // 送ってよい時刻が締め切りより後なら送らない
+        assert_eq!(
+            dm_send_time(
+                jst("2025-10-12 20:00"),
+                day,
+                jst("2025-10-12 10:00").timestamp(),
+                weekend
+            ),
+            None
+        );
+
+        // dm_due は送る時刻〜締め切りのあいだだけ true
+        let due = jst("2025-10-13 08:30");
+        assert!(!dm_due(
+            due,
+            day,
+            long_ago,
+            jst("2025-10-10 21:59"),
+            weekend
+        ));
+        assert!(dm_due(due, day, long_ago, jst("2025-10-10 22:00"), weekend));
+        assert!(!dm_due(
+            due,
+            day,
+            long_ago,
+            jst("2025-10-13 08:30"),
+            weekend
         ));
     }
 
@@ -988,6 +1335,56 @@ mod tests {
         assert!(first >= 3);
         f.check().await;
         assert_eq!(posts.lock().unwrap().len(), first * 2);
+        server.abort();
+    }
+    /// 自分だけの宿題の通知と、個人のまとめも、つながらなかったら1回だけ再送する
+    #[tokio::test]
+    async fn personal_messages_are_resent_once_after_recovery() {
+        const WEEK: i64 = 7 * 24 * 3600;
+        let (f, listener) = Fixture::new("personal").await;
+        let due = (local_now() + Duration::days(3)).format(DUE_FORMAT);
+        f.db.hw_add(crate::models::NewHomework {
+            kind: HwKind::Homework,
+            guild_id: crate::models::personal_space("8"),
+            channel_id: "0".into(),
+            created_by: "8".into(),
+            subject: "塾".into(),
+            title: "英単語".into(),
+            description: None,
+            due_date: due.to_string(),
+            repeat_id: None,
+        })
+        .await
+        .unwrap();
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute("UPDATE homework SET created_at = 0", [])
+            .unwrap();
+        let patch = crate::models::UserSettingsPatch {
+            remind_before: Some(Some(WEEK)),
+            summary_time: Some(Some(local_now().format("%H:%M").to_string())),
+            ..Default::default()
+        };
+        f.db.user_update_settings("8".into(), patch).await.unwrap();
+        let members = Members::new(Arc::clone(&f.http), Arc::new(serenity::Cache::new()));
+        let check = async || {
+            f.check().await;
+            check_personal_summaries(&f.db, &f.http, &members, None)
+                .await
+                .unwrap();
+        };
+
+        drop(listener); // つながらない状態
+        check().await;
+        check().await;
+        let listener = tokio::net::TcpListener::bind(f.addr).await.unwrap();
+        let (posts, server) = fake_discord(listener, 200).await;
+        check().await;
+        check().await;
+        // DM: サーバーの宿題の通知・自分だけの宿題の通知・個人のまとめ
+        let posts = posts.lock().unwrap();
+        let dms = posts.iter().filter(|p| p.contains("/channels/77/")).count();
+        assert_eq!((dms, posts.len()), (3, 5), "{posts:?}");
         server.abort();
     }
 }

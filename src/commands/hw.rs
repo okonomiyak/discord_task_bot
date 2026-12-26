@@ -5,15 +5,18 @@ use poise::serenity_prelude::{
 };
 
 use super::{
-    WebTab, build_pages, ctx_web_button, due_help, gcal_button, link_row, parse_due_with,
-    reply_ephemeral, send_paginated, truncate,
+    WebTab, bot_guild, build_pages, ctx_web_button, due_help, gcal_button, link_row,
+    parse_due_with, reply_ephemeral, send_paginated, truncate, web_button,
 };
 use crate::{
     Context, Data, Error,
     db::HwEdit,
     hw_notify::{role_allowed_mentions, with_role_mention},
+    mine::{self, MineItem},
     models::{
-        Homework, HwKind, HwQuery, HwRepeat, HwSettings, HwSettingsPatch, NewHomework, WEEKDAYS_JA,
+        Homework, HwKind, HwQuery, HwRepeat, HwSettings, HwSettingsPatch, NewHomework,
+        UserSettings, UserSettingsPatch, WEEKDAYS_JA, format_quiet_days, parse_quiet_days,
+        personal_owner, personal_space,
     },
     stats::{self, StatsPeriod},
     time::{DUE_FORMAT, format_due, format_duration, local_now, next_weekly, parse_time, timezone},
@@ -99,6 +102,65 @@ async fn reply_hw_not_found(ctx: Context<'_>, id: i64) -> Result<(), Error> {
     reply_ephemeral(ctx, format!("宿題・テスト #{} が見つかりません。", id)).await
 }
 
+/// コマンドを使った人の「自分だけのスペース」
+fn my_space(ctx: Context<'_>) -> String {
+    personal_space(&ctx.author().id.to_string())
+}
+
+/// 新しく登録する場所。ボットのいるサーバーで private でなければそのサーバー、
+/// それ以外（private・DM・ボットのいないサーバー）は自分だけのスペース
+fn target_space(ctx: Context<'_>, private: bool) -> String {
+    match bot_guild(ctx) {
+        Some(g) if !private => g.to_string(),
+        _ => my_space(ctx),
+    }
+}
+
+/// 一覧を出す場所（ボットのいるサーバーならそのサーバー、DM などでは自分だけのスペース）
+fn list_space(ctx: Context<'_>) -> String {
+    target_space(ctx, false)
+}
+
+/// ID で宿題・テストを探す。見てよいものだけ返す:
+/// - 自分だけのもの（どこからでも）
+/// - サーバーで使ったときは、そのサーバーのもの
+/// - DM などで使ったときは、自分が入っているサーバーのもの
+async fn find_hw(ctx: Context<'_>, id: i64) -> Result<Option<Homework>, Error> {
+    let Some(hw) = ctx.data().db.hw_get_any(id).await? else {
+        return Ok(None);
+    };
+    let me = ctx.author().id.to_string();
+    let visible = match (personal_owner(&hw.guild_id), bot_guild(ctx)) {
+        (Some(owner), _) => owner == me,
+        (None, Some(g)) => hw.guild_id == g.to_string(),
+        (None, None) => mine::can_see(&ctx.data().members, &hw, &me).await,
+    };
+    Ok(visible.then_some(hw))
+}
+
+/// やること一覧など、自分に関係するもの: サーバーではそのサーバーと自分だけの分、
+/// DM などでは自分だけの分と、自分が入っているサーバーの分（サーバー名付き）
+async fn my_items(ctx: Context<'_>, query: HwQuery) -> Result<Vec<MineItem>, Error> {
+    let db = &ctx.data().db;
+    match bot_guild(ctx) {
+        Some(g) => {
+            let mut items: Vec<MineItem> = db
+                .hw_list(g.to_string(), query.clone())
+                .await?
+                .into_iter()
+                .chain(db.hw_list(my_space(ctx), query.clone()).await?)
+                .map(|hw| (hw, None))
+                .collect();
+            mine::sort(&mut items, query.newest_first);
+            Ok(items)
+        }
+        None => {
+            let me = ctx.author().id.to_string();
+            mine::collect(db, &ctx.data().members, &me, query).await
+        }
+    }
+}
+
 /// 登録者か「メッセージの管理」権限がある人か
 async fn can_modify(ctx: Context<'_>, created_by: &str) -> bool {
     created_by == ctx.author().id.to_string()
@@ -109,32 +171,40 @@ async fn can_modify(ctx: Context<'_>, created_by: &str) -> bool {
             .is_some_and(|p| p.manage_messages())
 }
 
-/// 一覧の1件分の表示（viewer が完了済みかも表示する）
-fn hw_field(hw: &Homework, viewer: &str) -> (String, String) {
+/// 一覧の1件分の表示（viewer が完了済みかも表示する）。
+/// 自分だけのものには 🔒、server を渡すとどのサーバーのものかも付ける
+fn hw_field(hw: &Homework, viewer: &str, server: Option<&str>) -> (String, String) {
     let repeat = if hw.repeat_id.is_some() { "🔁 " } else { "" };
-    match hw.kind {
+    let lock = if hw.owner().is_some() { "🔒 " } else { "" };
+    let (name, mut value) = match hw.kind {
         HwKind::Homework => {
             let mine = if hw.is_done_by(viewer) { "✅" } else { "⬜" };
+            let done = if hw.owner().is_some() {
+                "自分だけ".to_string()
+            } else {
+                format!("完了 {}人", hw.done_by.len())
+            };
             (
                 format!(
-                    "{} [{}] {}{}",
+                    "{} [{}] {}{}{}",
                     mine,
                     hw.id,
+                    lock,
                     repeat,
                     truncate(&hw.label(), 80)
                 ),
-                format!(
-                    "期限: {} | 完了 {}人",
-                    format_due(Some(&hw.due_date)),
-                    hw.done_by.len()
-                ),
+                format!("期限: {} | {}", format_due(Some(&hw.due_date)), done),
             )
         }
         HwKind::Exam => (
-            format!("[{}] {}", hw.id, truncate(&hw.label(), 80)),
+            format!("[{}] {}{}", hw.id, lock, truncate(&hw.label(), 80)),
             format!("日時: {}", format_due(Some(&hw.due_date))),
         ),
+    };
+    if let Some(server) = server {
+        value += &format!(" | {}", truncate(server, 40));
     }
+    (name, value)
 }
 
 fn hw_embed(hw: &Homework, title: &str, colour: Colour) -> CreateEmbed {
@@ -153,10 +223,25 @@ fn hw_embed(hw: &Homework, title: &str, colour: Colour) -> CreateEmbed {
             true,
         )
         .field("内容", &hw.title, false)
-        .field("メモ", hw.description.as_deref().unwrap_or("なし"), false)
-        .field("登録者", format!("<@{}>", hw.created_by), true);
+        .field("メモ", hw.description.as_deref().unwrap_or("なし"), false);
+    if hw.owner().is_some() {
+        embed = embed.field("見える人", "🔒 自分だけ（他の人には見えません）", true);
+        if hw.kind == HwKind::Homework {
+            embed = embed.field(
+                "状態",
+                if hw.done_by.is_empty() {
+                    "未完了"
+                } else {
+                    "✅ 完了"
+                },
+                true,
+            );
+        }
+    } else {
+        embed = embed.field("登録者", format!("<@{}>", hw.created_by), true);
+    }
 
-    if hw.kind == HwKind::Homework {
+    if hw.kind == HwKind::Homework && hw.owner().is_none() {
         let done = match hw.done_by.len() {
             0 => "まだいません".to_string(),
             n if n <= 30 => format!(
@@ -247,15 +332,20 @@ pub async fn handle_component(
     let Ok(id) = id.parse::<i64>() else {
         return Ok(());
     };
-    // サーバー内で押された場合は、そのサーバーの宿題のボタンだけ受け付ける
-    if interaction
+    let user = interaction.user.id.to_string();
+    // 自分だけの宿題は、持ち主だけが押せる
+    if let Some(owner) = personal_owner(guild_id) {
+        if owner != user {
+            return Ok(());
+        }
+    } else if interaction
         .guild_id
         .is_some_and(|g| g.to_string() != guild_id)
     {
+        // サーバー内で押された場合は、そのサーバーの宿題のボタンだけ受け付ける
         return Ok(());
     }
 
-    let user = interaction.user.id.to_string();
     let changed = data
         .db
         .hw_set_done(id, guild_id.to_string(), user, done)
@@ -266,6 +356,9 @@ pub async fn handle_component(
     reply = match (hw, changed) {
         (Some(hw), Some(changed)) => {
             let content = match (done, changed) {
+                (true, true) if hw.owner().is_some() => {
+                    format!("✅ #{} {} を完了にしました！", hw.id, hw.label())
+                }
                 (true, true) => format!(
                     "✅ #{} {} を完了にしました！（完了 {}人）",
                     hw.id,
@@ -303,15 +396,15 @@ pub async fn handle_component(
 // ────────────────────────────────────────────────────────────────────────────
 
 async fn ac_subject(ctx: Context<'_>, partial: &str) -> Vec<String> {
-    let Some(guild_id) = ctx.guild_id() else {
-        return vec![];
-    };
-    let subjects = ctx
-        .data()
-        .db
-        .hw_subjects(guild_id.to_string())
-        .await
-        .unwrap_or_default();
+    let db = &ctx.data().db;
+    let mut subjects = db.hw_subjects(list_space(ctx)).await.unwrap_or_default();
+    if bot_guild(ctx).is_some() {
+        for s in db.hw_subjects(my_space(ctx)).await.unwrap_or_default() {
+            if !subjects.contains(&s) {
+                subjects.push(s);
+            }
+        }
+    }
     subjects
         .into_iter()
         .filter(|s| s.contains(partial))
@@ -320,23 +413,21 @@ async fn ac_subject(ctx: Context<'_>, partial: &str) -> Vec<String> {
 }
 
 async fn ac_homework(ctx: Context<'_>, partial: &str, query: HwQuery) -> Vec<AutocompleteChoice> {
-    let Some(guild_id) = ctx.guild_id() else {
-        return vec![];
-    };
-    let list = ctx
-        .data()
-        .db
-        .hw_list(guild_id.to_string(), query)
-        .await
-        .unwrap_or_default();
-    list.into_iter()
-        .map(|hw| {
+    let items = my_items(ctx, query).await.unwrap_or_default();
+    items
+        .into_iter()
+        .map(|(hw, server)| {
             let due = hw
                 .due_date
                 .get(5..)
                 .unwrap_or(&hw.due_date)
                 .replace('-', "/");
-            let label = truncate(&format!("#{} {} (〆 {})", hw.id, hw.label(), due), 100);
+            let lock = if hw.owner().is_some() { "🔒 " } else { "" };
+            let server = server.map(|s| format!("・{s}")).unwrap_or_default();
+            let label = truncate(
+                &format!("#{} {lock}{} (〆 {due}){server}", hw.id, hw.label()),
+                100,
+            );
             (label, hw.id)
         })
         .filter(|(label, _)| label.contains(partial))
@@ -347,9 +438,11 @@ async fn ac_homework(ctx: Context<'_>, partial: &str, query: HwQuery) -> Vec<Aut
 
 /// 1件の宿題・テストに付けるリンク（Googleカレンダーに追加・Web で開く）
 fn hw_links(ctx: Context<'_>, hw: &Homework) -> Vec<CreateButton> {
+    let web = ctx.data().web_url.as_deref();
     [
-        gcal_button(hw, ctx.data().web_url.as_deref()),
-        ctx_web_button(ctx, WebTab::from(hw.kind)),
+        gcal_button(hw, web),
+        // その宿題がある場所（サーバー・自分だけ）を開く
+        web_button(web, Some(&hw.guild_id), WebTab::from(hw.kind)),
     ]
     .into_iter()
     .flatten()
@@ -394,15 +487,14 @@ async fn ac_any(ctx: Context<'_>, partial: &str) -> Vec<AutocompleteChoice> {
 }
 
 async fn ac_repeat(ctx: Context<'_>, partial: &str) -> Vec<AutocompleteChoice> {
-    let Some(guild_id) = ctx.guild_id() else {
-        return vec![];
-    };
-    let list = ctx
-        .data()
-        .db
-        .hw_repeats(Some(guild_id.to_string()))
+    let db = &ctx.data().db;
+    let mut list = db
+        .hw_repeats(Some(list_space(ctx)))
         .await
         .unwrap_or_default();
+    if bot_guild(ctx).is_some() {
+        list.extend(db.hw_repeats(Some(my_space(ctx))).await.unwrap_or_default());
+    }
     list.into_iter()
         .map(|r| (truncate(&repeat_label(&r), 100), r.id))
         .filter(|(label, _)| label.contains(partial))
@@ -413,8 +505,13 @@ async fn ac_repeat(ctx: Context<'_>, partial: &str) -> Vec<AutocompleteChoice> {
 
 fn repeat_label(r: &HwRepeat) -> String {
     format!(
-        "#{} 毎週{}曜 {} {}｜{}",
+        "#{} {}毎週{}曜 {} {}｜{}",
         r.id,
+        if personal_owner(&r.guild_id).is_some() {
+            "🔒 "
+        } else {
+            ""
+        },
         WEEKDAYS_JA[r.weekday as usize % 7],
         r.time,
         r.subject,
@@ -426,12 +523,12 @@ fn repeat_label(r: &HwRepeat) -> String {
 // Command group
 // ────────────────────────────────────────────────────────────────────────────
 
-/// 宿題の管理（課題はみんなで共有、完了は自分ごと）
+/// 宿題の管理（サーバーではみんなで共有、private や DM では自分だけ）
 #[poise::command(
     slash_command,
     subcommands(
         "add", "copy", "todo", "list", "share", "done", "undo", "view", "edit", "delete", "exam",
-        "repeat", "stats", "settings", "notify", "role"
+        "repeat", "stats", "me", "settings", "notify", "role"
     )
 )]
 pub async fn hw(_ctx: Context<'_>) -> Result<(), Error> {
@@ -442,7 +539,7 @@ pub async fn hw(_ctx: Context<'_>) -> Result<(), Error> {
 // /hw add
 // ────────────────────────────────────────────────────────────────────────────
 
-/// 宿題を登録する（サーバーのみんなに共有されます）
+/// 宿題を登録する（サーバーのみんなに共有。private:true や DM では自分だけ）
 #[poise::command(slash_command)]
 pub async fn add(
     ctx: Context<'_>,
@@ -457,8 +554,19 @@ pub async fn add(
     #[description = "メモ（提出方法・リンクなど）"]
     #[max_length = 1000]
     memo: Option<String>,
+    #[description = "自分だけの宿題にする（他の人には見えない。DM では常に自分だけ）"]
+    private: Option<bool>,
 ) -> Result<(), Error> {
-    register(ctx, HwKind::Homework, subject, title, due, memo).await
+    register(
+        ctx,
+        HwKind::Homework,
+        subject,
+        title,
+        due,
+        memo,
+        private.unwrap_or(false),
+    )
+    .await
 }
 
 async fn register(
@@ -468,20 +576,32 @@ async fn register(
     title: String,
     due: String,
     memo: Option<String>,
+    private: bool,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
+    let guild_id = target_space(ctx, private);
+    let personal = personal_owner(&guild_id).is_some();
     let db = &ctx.data().db;
     let Some(due_date) = require_valid_due!(ctx, guild_id, Some(due)) else {
         return Ok(());
     };
-    // 3秒以内に応答しないと Discord 側で失敗表示になり、再実行で二重登録されやすいので先に応答しておく
-    ctx.defer().await?;
+    // 3秒以内に応答しないと Discord 側で失敗表示になり、再実行で二重登録されやすいので先に応答しておく。
+    // 自分だけの宿題は、他の人に見えないよう最初から自分にだけ表示する
+    if personal {
+        ctx.defer_ephemeral().await?;
+    } else {
+        ctx.defer().await?;
+    }
 
     let (id, created) = db
         .hw_add(NewHomework {
             kind,
             guild_id: guild_id.clone(),
-            channel_id: ctx.channel_id().to_string(),
+            // 自分だけの宿題はチャンネルに通知しない
+            channel_id: if personal {
+                "0".to_string()
+            } else {
+                ctx.channel_id().to_string()
+            },
             created_by: ctx.author().id.to_string(),
             subject: subject.trim().to_string(),
             title,
@@ -495,11 +615,37 @@ async fn register(
         return reply_hw_not_found(ctx, id).await;
     };
     if !created {
-        ctx.say(format!(
-            "#{} {} はさっき登録済みなので、新しくは登録しませんでした。",
-            hw.id,
-            hw.label()
-        ))
+        ctx.send(
+            poise::CreateReply::default()
+                .ephemeral(personal)
+                .content(format!(
+                    "#{} {} はさっき登録済みなので、新しくは登録しませんでした。",
+                    hw.id,
+                    hw.label()
+                )),
+        )
+        .await?;
+        return Ok(());
+    }
+    if personal {
+        let title = match kind {
+            HwKind::Homework => "🔒 自分だけの宿題を登録しました",
+            HwKind::Exam => "🔒 自分だけのテストを登録しました",
+        };
+        let embed =
+            hw_embed(&hw, title, Colour(0x5865F2)).footer(serenity::CreateEmbedFooter::new(
+                "他の人には見えません。期限前の DM 通知や毎日のまとめの設定は /hw me",
+            ));
+        let components = match kind {
+            HwKind::Homework => done_buttons(std::slice::from_ref(&hw), false, hw_links(ctx, &hw)),
+            HwKind::Exam => link_row(hw_links(ctx, &hw)),
+        };
+        ctx.send(
+            poise::CreateReply::default()
+                .ephemeral(true)
+                .embed(embed)
+                .components(components),
+        )
         .await?;
         return Ok(());
     }
@@ -539,7 +685,7 @@ async fn register(
 // /hw todo
 // ────────────────────────────────────────────────────────────────────────────
 
-/// 自分がまだ終わっていない宿題を表示する（自分にだけ表示）
+/// 自分がまだ終わっていない宿題（自分だけの分も。DM では入っているサーバーの分もまとめて）
 #[poise::command(slash_command)]
 pub async fn todo(
     ctx: Context<'_>,
@@ -547,8 +693,9 @@ pub async fn todo(
     #[autocomplete = "ac_subject"]
     subject: Option<String>,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
     let me = ctx.author().id.to_string();
+    // DM では入っているサーバーを確かめるのに時間がかかることがあるので先に応答しておく
+    ctx.defer_ephemeral().await?;
 
     let query = HwQuery {
         kind: Some(HwKind::Homework),
@@ -557,7 +704,7 @@ pub async fn todo(
         not_done_by: Some(me.clone()),
         ..Default::default()
     };
-    let list = ctx.data().db.hw_list(guild_id, query).await?;
+    let list = my_items(ctx, query).await?;
 
     if list.is_empty() {
         reply_ephemeral(ctx, "🎉 未完了の宿題はありません！").await?;
@@ -569,8 +716,8 @@ pub async fn todo(
         "📝 あなたの未完了の宿題",
         Colour(0xE67E22),
         &list,
-        |hw| {
-            let (name, value) = hw_field(hw, &me);
+        |(hw, server)| {
+            let (name, value) = hw_field(hw, &me, server.as_deref());
             if hw.due_date < now {
                 (format!("⚠️ 期限切れ {}", name), value)
             } else {
@@ -603,7 +750,9 @@ async fn show_list(
     subject: Option<String>,
     past: bool,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
+    // サーバーではそのサーバーの一覧（みんなに見える）、DM などでは自分だけの一覧
+    let guild_id = list_space(ctx);
+    let personal = personal_owner(&guild_id).is_some();
     let now = local_now().format(DUE_FORMAT).to_string();
 
     let query = HwQuery {
@@ -636,6 +785,9 @@ async fn show_list(
         (HwKind::Exam, false) => "📝 テストの予定",
     }
     .to_string();
+    if personal {
+        title = format!("🔒 {}（自分だけ）", title);
+    }
     if let Some(s) = &subject {
         title += &format!("（{}）", truncate(s, 30));
     }
@@ -644,8 +796,14 @@ async fn show_list(
         HwKind::Homework => Colour(0x9B59B6),
         HwKind::Exam => Colour(0xE74C3C),
     };
-    let pages = build_pages(&title, colour, &list, |hw| hw_field(hw, &me));
-    send_paginated(ctx, pages, false, ctx_web_button(ctx, WebTab::from(kind))).await
+    let pages = build_pages(&title, colour, &list, |hw| hw_field(hw, &me, None));
+    send_paginated(
+        ctx,
+        pages,
+        personal,
+        ctx_web_button(ctx, WebTab::from(kind)),
+    )
+    .await
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -675,13 +833,13 @@ pub async fn undo(
 }
 
 async fn set_done(ctx: Context<'_>, id: i64, done: bool) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
     let db = &ctx.data().db;
     let me = ctx.author().id.to_string();
 
-    let Some(hw) = db.hw_get(id, guild_id.clone()).await? else {
+    let Some(hw) = find_hw(ctx, id).await? else {
         return reply_hw_not_found(ctx, id).await;
     };
+    let guild_id = hw.guild_id.clone();
     if hw.kind == HwKind::Exam {
         return reply_ephemeral(ctx, "テストには完了の記録はありません。").await;
     }
@@ -693,6 +851,9 @@ async fn set_done(ctx: Context<'_>, id: i64, done: bool) -> Result<(), Error> {
     };
 
     let msg = match (done, changed) {
+        (true, true) if hw.owner().is_some() => {
+            format!("✅ #{} {} を完了にしました！", hw.id, hw.label())
+        }
         (true, true) => format!(
             "✅ #{} {} を完了にしました！（完了 {}人）",
             hw.id,
@@ -718,8 +879,7 @@ pub async fn view(
     #[autocomplete = "ac_any"]
     id: i64,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
-    let Some(hw) = ctx.data().db.hw_get(id, guild_id).await? else {
+    let Some(hw) = find_hw(ctx, id).await? else {
         return reply_hw_not_found(ctx, id).await;
     };
     let colour = match hw.kind {
@@ -731,6 +891,8 @@ pub async fn view(
     let embed = hw_embed(&hw, &title, colour);
     ctx.send(
         poise::CreateReply::default()
+            // 自分だけのものは他の人に見せない
+            .ephemeral(hw.owner().is_some())
             .embed(embed)
             .components(done_buttons(
                 std::slice::from_ref(&hw),
@@ -761,10 +923,11 @@ pub async fn copy(
     #[max_length = 1000]
     memo: Option<String>,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
-    let Some(src) = ctx.data().db.hw_get(id, guild_id).await? else {
+    let Some(src) = find_hw(ctx, id).await? else {
         return reply_hw_not_found(ctx, id).await;
     };
+    // 自分だけのものは自分だけのまま複製する
+    let private = src.owner().is_some();
     register(
         ctx,
         src.kind,
@@ -772,6 +935,7 @@ pub async fn copy(
         title.unwrap_or(src.title),
         due,
         memo.or(src.description),
+        private,
     )
     .await
 }
@@ -796,8 +960,6 @@ pub async fn share(
     #[autocomplete = "ac_subject"]
     subject: Option<String>,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
-    let guild_id_for_settings = guild_id.clone();
     let kind = kind.unwrap_or(ShareKind::All);
     let db = &ctx.data().db;
     let base = HwQuery {
@@ -805,24 +967,36 @@ pub async fn share(
         due_from: Some(local_now().format(DUE_FORMAT).to_string()),
         ..Default::default()
     };
+    // サーバーではそのサーバーの宿題、DM などでは自分だけの分と入っているサーバーの分
+    let in_guild = bot_guild(ctx);
+    let fetch = |query: HwQuery| async move {
+        match in_guild {
+            Some(g) => db.hw_list(g.to_string(), query).await,
+            None => Ok(my_items(ctx, query)
+                .await?
+                .into_iter()
+                .map(|(hw, _)| hw)
+                .collect()),
+        }
+    };
     let homework = if kind == ShareKind::Exam {
         vec![]
     } else {
-        let query = HwQuery {
+        fetch(HwQuery {
             kind: Some(HwKind::Homework),
             not_done_by: mine.unwrap_or(false).then(|| ctx.author().id.to_string()),
             ..base.clone()
-        };
-        db.hw_list(guild_id.clone(), query).await?
+        })
+        .await?
     };
     let exams = if kind == ShareKind::Homework {
         vec![]
     } else {
-        let query = HwQuery {
+        fetch(HwQuery {
             kind: Some(HwKind::Exam),
             ..base
-        };
-        db.hw_list(guild_id, query).await?
+        })
+        .await?
     };
 
     let text = crate::share::share_text(&homework, &exams);
@@ -833,10 +1007,10 @@ pub async fn share(
     // 長押し（PC はドラッグで選択）でコピーできるよう、本文だけにする。
     // 内容に URL があってもカードを出さない設定のときは、Discord に直接応答してフラグを付ける
     // （poise の返信ではメッセージのフラグを指定できない）
-    let hide = db
-        .hw_settings(guild_id_for_settings)
-        .await?
-        .hide_link_previews;
+    let hide = match in_guild {
+        Some(g) => db.hw_settings(g.to_string()).await?.hide_link_previews,
+        None => true,
+    };
     let components = link_row(ctx_web_button(ctx, WebTab::Todo));
     if hide && let poise::Context::Application(actx) = ctx {
         let mut flags = serenity::InteractionResponseFlags::EPHEMERAL;
@@ -889,13 +1063,16 @@ pub async fn edit(
     #[max_length = 1000]
     memo: Option<String>,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
     let db = &ctx.data().db;
 
     if subject.is_none() && title.is_none() && due.is_none() && memo.is_none() {
         reply_ephemeral(ctx, "変更する項目を少なくとも1つ指定してください。").await?;
         return Ok(());
     }
+    let Some(found) = find_hw(ctx, id).await? else {
+        return reply_hw_not_found(ctx, id).await;
+    };
+    let guild_id = found.guild_id.clone();
     let due_date = require_valid_due!(ctx, guild_id, due);
 
     let edit = HwEdit {
@@ -910,7 +1087,12 @@ pub async fn edit(
 
     let title = format!("✏️ {} #{} を更新しました", hw.kind.display(), hw.id);
     let embed = hw_embed(&hw, &title, Colour(0x3498DB));
-    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .ephemeral(hw.owner().is_some())
+            .embed(embed),
+    )
+    .await?;
     Ok(())
 }
 
@@ -926,13 +1108,14 @@ pub async fn delete(
     #[autocomplete = "ac_any"]
     id: i64,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
     let db = &ctx.data().db;
 
-    let Some(hw) = db.hw_get(id, guild_id.clone()).await? else {
+    let Some(hw) = find_hw(ctx, id).await? else {
         return reply_hw_not_found(ctx, id).await;
     };
-    if !can_modify(ctx, &hw.created_by).await {
+    let guild_id = hw.guild_id.clone();
+    // 自分だけのものは持ち主（find_hw で確認済み）が消せる
+    if hw.owner().is_none() && !can_modify(ctx, &hw.created_by).await {
         reply_ephemeral(
             ctx,
             format!(
@@ -947,12 +1130,16 @@ pub async fn delete(
     if db.hw_delete(id, guild_id).await?.is_none() {
         return reply_hw_not_found(ctx, id).await;
     }
-    ctx.say(format!(
-        "🗑️ {} #{} {} を削除しました。",
-        hw.kind.display(),
-        hw.id,
-        hw.label()
-    ))
+    ctx.send(
+        poise::CreateReply::default()
+            .ephemeral(hw.owner().is_some())
+            .content(format!(
+                "🗑️ {} #{} {} を削除しました。",
+                hw.kind.display(),
+                hw.id,
+                hw.label()
+            )),
+    )
     .await?;
     Ok(())
 }
@@ -982,8 +1169,19 @@ pub async fn exam_add(
     #[description = "メモ（範囲・持ち物など）"]
     #[max_length = 1000]
     memo: Option<String>,
+    #[description = "自分だけのテストにする（他の人には見えない。DM では常に自分だけ）"]
+    private: Option<bool>,
 ) -> Result<(), Error> {
-    register(ctx, HwKind::Exam, subject, title, date, memo).await
+    register(
+        ctx,
+        HwKind::Exam,
+        subject,
+        title,
+        date,
+        memo,
+        private.unwrap_or(false),
+    )
+    .await
 }
 
 /// テストの予定を表示する
@@ -1027,8 +1225,11 @@ pub async fn repeat_add(
     #[description = "メモ"]
     #[max_length = 1000]
     memo: Option<String>,
+    #[description = "自分だけの毎週の宿題にする（他の人には見えない。DM では常に自分だけ）"]
+    private: Option<bool>,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
+    let guild_id = target_space(ctx, private.unwrap_or(false));
+    let personal = personal_owner(&guild_id).is_some();
     let db = &ctx.data().db;
 
     let time = match time {
@@ -1053,7 +1254,11 @@ pub async fn repeat_add(
     let repeat = HwRepeat {
         id: 0,
         guild_id: guild_id.clone(),
-        channel_id: ctx.channel_id().to_string(),
+        channel_id: if personal {
+            "0".to_string()
+        } else {
+            ctx.channel_id().to_string()
+        },
         created_by: ctx.author().id.to_string(),
         subject: subject.trim().to_string(),
         title,
@@ -1069,7 +1274,7 @@ pub async fn repeat_add(
         .format(DUE_FORMAT)
         .to_string();
     let first = match db.hw_repeat_generate(rid, first_due).await? {
-        Some(id) => db.hw_get(id, guild_id).await?,
+        Some(id) => db.hw_get(id, guild_id.clone()).await?,
         None => None,
     };
 
@@ -1091,17 +1296,26 @@ pub async fn repeat_add(
         reply = reply.components(done_buttons(
             std::slice::from_ref(hw),
             false,
-            ctx_web_button(ctx, WebTab::Settings),
+            web_button(
+                ctx.data().web_url.as_deref(),
+                Some(&guild_id),
+                WebTab::Settings,
+            ),
         ));
     }
-    ctx.send(reply.embed(embed)).await?;
+    if personal {
+        embed = embed.title("🔒 自分だけの毎週の宿題を登録しました");
+    }
+    ctx.send(reply.ephemeral(personal).embed(embed)).await?;
     Ok(())
 }
 
 /// 毎週の宿題の一覧
 #[poise::command(slash_command, rename = "list")]
 pub async fn repeat_list(ctx: Context<'_>) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
+    // サーバーではそのサーバーの分、DM などでは自分だけの分
+    let guild_id = list_space(ctx);
+    let personal = personal_owner(&guild_id).is_some();
     let list = ctx.data().db.hw_repeats(Some(guild_id)).await?;
     if list.is_empty() {
         return reply_ephemeral(
@@ -1120,7 +1334,7 @@ pub async fn repeat_list(ctx: Context<'_>) -> Result<(), Error> {
             ),
         )
     });
-    send_paginated(ctx, pages, false, ctx_web_button(ctx, WebTab::Settings)).await
+    send_paginated(ctx, pages, personal, ctx_web_button(ctx, WebTab::Settings)).await
 }
 
 /// 毎週の宿題を止める（登録済みの宿題は残ります）
@@ -1131,13 +1345,19 @@ pub async fn repeat_delete(
     #[autocomplete = "ac_repeat"]
     id: i64,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
     let db = &ctx.data().db;
 
-    let Some(r) = db.hw_repeat_get(id, guild_id.clone()).await? else {
+    // この場所（サーバー）の分か、自分だけの分
+    let found = match db.hw_repeat_get(id, list_space(ctx)).await? {
+        Some(r) => Some(r),
+        None => db.hw_repeat_get(id, my_space(ctx)).await?,
+    };
+    let Some(r) = found else {
         return reply_ephemeral(ctx, format!("毎週の宿題 #{} が見つかりません。", id)).await;
     };
-    if !can_modify(ctx, &r.created_by).await {
+    let guild_id = r.guild_id.clone();
+    let personal = personal_owner(&guild_id).is_some();
+    if !personal && !can_modify(ctx, &r.created_by).await {
         return reply_ephemeral(
             ctx,
             format!(
@@ -1148,10 +1368,14 @@ pub async fn repeat_delete(
         .await;
     }
     db.hw_repeat_delete(id, guild_id).await?;
-    ctx.say(format!(
-        "⏹️ 毎週の宿題 {} を止めました（登録済みの宿題は残ります）。",
-        repeat_label(&r)
-    ))
+    ctx.send(
+        poise::CreateReply::default()
+            .ephemeral(personal)
+            .content(format!(
+                "⏹️ 毎週の宿題 {} を止めました（登録済みの宿題は残ります）。",
+                repeat_label(&r)
+            )),
+    )
     .await?;
     Ok(())
 }
@@ -1177,7 +1401,6 @@ pub async fn stats(
     #[description = "期間 (デフォルト: 今月)"] period: Option<StatsPeriodChoice>,
     #[description = "チャンネルのみんなに見せる (デフォルト: 自分にだけ表示)"] public: Option<bool>,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
     let period = match period.unwrap_or(StatsPeriodChoice::Month) {
         StatsPeriodChoice::Week => StatsPeriod::Week,
         StatsPeriodChoice::Month => StatsPeriod::Month,
@@ -1185,27 +1408,40 @@ pub async fn stats(
     };
     let now = local_now();
     let (due_from, due_until, label) = period.range(now);
-    let list = ctx
-        .data()
-        .db
-        .hw_list(
-            guild_id.clone(),
-            HwQuery {
-                kind: Some(HwKind::Homework),
-                due_from,
-                due_until,
-                ..Default::default()
-            },
-        )
-        .await?;
+    let query = HwQuery {
+        kind: Some(HwKind::Homework),
+        due_from,
+        due_until,
+        ..Default::default()
+    };
     let me = ctx.author();
+    // サーバーではそのサーバーの宿題（クラス平均つき）、DM などでは自分だけの分と入っているサーバーの分
+    let (list, class, scope) = match bot_guild(ctx) {
+        Some(g) => {
+            let list = ctx.data().db.hw_list(g.to_string(), query).await?;
+            let participants = ctx.data().db.hw_participants(g.to_string()).await?;
+            let class = stats::class_average(&list, &participants);
+            (list, Some(class), "の宿題")
+        }
+        None => {
+            ctx.defer_ephemeral().await?;
+            let list: Vec<Homework> = my_items(ctx, query)
+                .await?
+                .into_iter()
+                .map(|(hw, _)| hw)
+                .collect();
+            (
+                list,
+                None,
+                "の宿題（自分だけの分と、入っているサーバーの分）",
+            )
+        }
+    };
     let s = stats::compute(&list, &me.id.to_string(), now);
-    let participants = ctx.data().db.hw_participants(guild_id).await?;
-    let class = stats::class_average(&list, &participants);
 
     let mut embed = CreateEmbed::new()
         .title(format!("📊 {} さんの達成率", me.display_name()))
-        .description(format!("**{label}** の宿題"))
+        .description(format!("**{label}**{scope}"))
         .colour(Colour(0x1ABC9C));
     if s.overall.total == 0 {
         embed = embed.field("全体", "この期間の宿題はありません", false);
@@ -1243,13 +1479,11 @@ pub async fn stats(
             .map(|sc| format!("`{}` {}", sc.count.bar(), truncate(&sc.subject, 20)))
             .collect();
         embed = embed.field("科目別", subjects.join("\n"), false);
-        if let Some(avg) = class.average {
+        if let Some(avg) = class.and_then(|c| c.average.map(|a| (a, c.participants))) {
+            let (avg, participants) = avg;
             embed = embed.field(
                 "クラス平均",
-                format!(
-                    "{avg}%（完了を記録したことがある {}人の平均）",
-                    class.participants
-                ),
+                format!("{avg}%（完了を記録したことがある {participants}人の平均）"),
                 false,
             );
         }
@@ -1320,8 +1554,8 @@ pub async fn role_setup(
         serenity::Role,
     >,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
-    let Some(gid) = ctx.guild_id() else {
+    let guild_id = require_bot_guild!(ctx);
+    let Some(gid) = bot_guild(ctx) else {
         return Ok(());
     };
     let db = &ctx.data().db;
@@ -1395,7 +1629,7 @@ pub async fn role_setup(
     required_permissions = "MANAGE_ROLES"
 )]
 pub async fn role_remove(ctx: Context<'_>) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
+    let guild_id = require_bot_guild!(ctx);
     ctx.data()
         .db
         .hw_update_settings(
@@ -1572,7 +1806,7 @@ pub async fn settings(
         MentionChoice,
     >,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
+    let guild_id = require_bot_guild!(ctx);
     let db = &ctx.data().db;
 
     let summary_time = match summary.as_deref().map(str::trim) {
@@ -1658,7 +1892,7 @@ pub async fn notify(
     ctx: Context<'_>,
     #[description = "期限のどれくらい前に DM するか（オフで停止）"] timing: Option<HwRemindChoice>,
 ) -> Result<(), Error> {
-    let guild_id = require_guild!(ctx);
+    let guild_id = require_bot_guild!(ctx);
     let db = &ctx.data().db;
     let me = ctx.author().id.to_string();
 
@@ -1685,4 +1919,107 @@ pub async fn notify(
         None => "🔕 DM 通知をオフにしました。".to_string(),
     };
     reply_ephemeral(ctx, msg).await
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// /hw me（自分の設定）
+// ────────────────────────────────────────────────────────────────────────────
+
+fn user_settings_embed(s: &UserSettings) -> CreateEmbed {
+    let summary = match &s.summary_time {
+        Some(t) => format!(
+            "毎日 {t}（自分だけの分と、入っているサーバーのまだ終わっていない宿題・近いテスト。何もない日は送りません）"
+        ),
+        None => "オフ".to_string(),
+    };
+    let remind = match s.remind_before {
+        Some(secs) => format!("{} に DM", format_duration(secs)),
+        None => "オフ".to_string(),
+    };
+    CreateEmbed::new()
+        .title("🙋 自分の設定")
+        .colour(Colour(0x5865F2))
+        .description("DM で届く通知とまとめの設定です。サーバーのみんなには影響しません。")
+        .field("自分だけの宿題・テストの通知", remind, false)
+        .field("毎日のまとめ（DM）", summary, false)
+        .field("DM を送らない曜日", format_quiet_days(s.quiet_days), false)
+        .footer(serenity::CreateEmbedFooter::new(format!(
+            "時刻は {} / 22:00〜7:00 と送らない曜日を避けて送ります / サーバーの宿題の DM 通知は、そのサーバーで /hw notify",
+            timezone()
+        )))
+}
+
+/// 自分の設定（DM で届く通知・毎日のまとめ・送らない曜日）。何も指定しないと今の設定を表示
+#[poise::command(slash_command)]
+pub async fn me(
+    ctx: Context<'_>,
+    #[description = "自分だけの宿題・テストを DM で知らせるタイミング"] remind: Option<
+        HwRemindChoice,
+    >,
+    #[description = "毎日のまとめを DM で受け取る時刻（例: 7:30 / オフ）"] summary: Option<String>,
+    #[description = "DM を送らない曜日（例: 土日 / 平日 / 月,水 / なし）"] quiet: Option<String>,
+) -> Result<(), Error> {
+    let db = &ctx.data().db;
+    let me = ctx.author().id.to_string();
+
+    let summary_time = match summary.as_deref().map(str::trim) {
+        None => None,
+        Some("オフ" | "off" | "OFF" | "なし") => Some(None),
+        Some(input) => match parse_time(input) {
+            Some(t) => Some(Some(t.format("%H:%M").to_string())),
+            None => {
+                return reply_ephemeral(
+                    ctx,
+                    format!("まとめの時刻 `{input}` を解釈できませんでした。`7:30` や `オフ` で指定してください。"),
+                )
+                .await;
+            }
+        },
+    };
+    let quiet_days = match quiet.as_deref() {
+        None => None,
+        Some(input) => match parse_quiet_days(input) {
+            Some(bits) => Some(bits),
+            None => {
+                return reply_ephemeral(
+                    ctx,
+                    format!("曜日 `{input}` を解釈できませんでした。`土日` `平日` `月,水` `なし` のように指定してください。"),
+                )
+                .await;
+            }
+        },
+    };
+    let patch = UserSettingsPatch {
+        remind_before: remind.map(|r| r.to_seconds()),
+        summary_time,
+        quiet_days,
+    };
+    let changed =
+        patch.remind_before.is_some() || patch.summary_time.is_some() || patch.quiet_days.is_some();
+    let s = if changed {
+        db.user_update_settings(me, patch).await?
+    } else {
+        db.user_settings(me).await?
+    };
+
+    let mut reply = poise::CreateReply::default()
+        .ephemeral(true)
+        .embed(user_settings_embed(&s))
+        .components(link_row(web_button(
+            ctx.data().web_url.as_deref(),
+            Some(&my_space(ctx)),
+            WebTab::Settings,
+        )));
+    if changed {
+        let mut note = "✅ 自分の設定を更新しました".to_string();
+        if s.quiet_days & 0x7f == 0x7f {
+            note += "\n⚠️ すべての曜日を「送らない」にしたので、DM の通知とまとめは届きません。";
+        }
+        if s.summary_time.is_some() || s.remind_before.is_some() {
+            note += "\n（ボットからの DM を受け取れるようにしておいてください）";
+        }
+        reply = reply.content(note);
+    }
+    ctx.send(reply).await?;
+    Ok(())
 }

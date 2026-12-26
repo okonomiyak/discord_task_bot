@@ -2,10 +2,11 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::sync::{Arc, Mutex};
 
 mod homework;
+mod user;
 mod web;
 
 pub use homework::HwEdit;
-pub use web::WebSession;
+pub use web::{ApiToken, MAX_API_TOKENS, WebSession};
 
 use crate::models::{PendingReminder, Priority, Task, TaskQuery, TaskSort, TaskStatus};
 use crate::time;
@@ -134,6 +135,7 @@ impl Database {
         }
 
         homework::init(&conn)?;
+        user::init(&conn)?;
         web::init(&conn)?;
 
         Ok(())

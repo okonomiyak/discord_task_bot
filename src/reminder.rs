@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use poise::serenity_prelude::{ChannelId, CreateMessage, Http};
+use poise::serenity_prelude::{Cache, ChannelId, CreateMessage, Http};
 
 use crate::{
     Error,
@@ -10,8 +10,9 @@ use crate::{
 };
 
 /// 60秒ごとにリマインダー・期限切れ・宿題の通知をチェックするループ
-pub async fn run(db: Database, http: Arc<Http>, web_url: Option<String>) {
+pub async fn run(db: Database, http: Arc<Http>, cache: Arc<Cache>, web_url: Option<String>) {
     let web = web_url.as_deref();
+    let members = crate::members::Members::new(Arc::clone(&http), cache);
     let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
     loop {
         interval.tick().await;
@@ -29,6 +30,10 @@ pub async fn run(db: Database, http: Arc<Http>, web_url: Option<String>) {
         }
         if let Err(e) = crate::hw_notify::check_summaries(&db, &http, web).await {
             eprintln!("宿題まとめ投稿エラー: {:?}", e);
+        }
+        if let Err(e) = crate::hw_notify::check_personal_summaries(&db, &http, &members, web).await
+        {
+            eprintln!("まとめ DM エラー: {:?}", e);
         }
     }
 }

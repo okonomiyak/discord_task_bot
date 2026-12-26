@@ -18,6 +18,16 @@ Rust で書かれた Discord サーバー向けのタスク・宿題管理ボッ
   - 期限前の通知（チャンネル・DM）は 22:00〜7:00 には送らない。22 時台・23 時台に当たる通知はその晩の 22:00 に早める（23:59 締め切りの「1日前」は前日の 22:00 に届く）。0:00〜7:00 に当たる通知は朝 7:00 に（間に合わなければ前の晩の 22:00）
   - 個人: 自分が未完了の宿題だけ DM でお知らせ（初期値: オフ）
 
+### 自分だけの宿題・個人で使う
+
+- **自分だけの宿題・テスト**: 塾の宿題や自分の予定など、他の人には見えないものを登録できる（Discord は `/hw add ... private:true`、Web は「自分だけ」にチェック、CLI は `hw add ... --private`）。チャンネルには投稿されず、通知も自分への DM だけ
+- **サーバーなしで使う**: ボットとの DM や、ボットを自分のアカウントに追加（ユーザーインストール）して使うと、`/hw` のコマンドがすべて自分だけの宿題帳になる。DM の `/hw todo` は、自分だけの宿題と、入っているサーバーのまだ終わっていない宿題をまとめて出す
+- **自分の設定**（`/hw me`・Web の設定画面・`hw me`）
+  - 自分だけの宿題・テストの DM 通知（初期値: 1日前）
+  - 毎日のまとめを DM で受け取る（初期値: オフ）。自分だけの分と、入っているサーバーのまだ終わっていない宿題・近いテスト。何もない日は送らない
+  - DM を送らない曜日（例: 土日）。その曜日に当たる DM の通知は前の日の 22:00 に送り、まとめも送らない
+- サーバーの一覧（`/hw list` やまとめ投稿）には、自分だけのものは一切出ない
+
 ### Web ダッシュボード
 
 Discord でログインして、ブラウザ（スマホ・PC）から宿題・テスト・タスクを確認・完了・登録・編集できます。
@@ -39,6 +49,8 @@ Discord でログインして、ブラウザ（スマホ・PC）から宿題・�
 - ✅ ボタンで自分の分を完了に。追加・編集・削除もその場で
 - Web から登録したものは Discord のチャンネルにも投稿される（完了ボタン付き）
 - 見られるのは「自分が入っていて、ボットもいるサーバー」だけ。削除の権限は Discord と同じ
+- 自分だけ: サーバーの切り替えの「自分だけ」で、自分だけの宿題・テストを見られる。サーバーを選んでいるときも、やること・カレンダー・検索に自分の分が「自分だけ」の印付きで出る。設定画面の「自分の設定」で DM の通知・まとめ・送らない曜日を変えられる
+- CLI（`hw` コマンド）: 設定画面で API トークンを発行すると、パソコンのコマンドや Claude Code などの AI から登録・完了・一覧ができる（「[CLI・AI から使う](#cli-hw-コマンドai-から使う)」）
 - OGP 対応: URL を Discord・LINE・X などに貼ると、画像付きのカードで表示される（画像は `src/web/og.png`、作り直すときは `assets/render-og.js`）。
   og:url・og:image は `WEB_BASE_URL` から作るので、外から見た URL を正しく設定しておく。スマホでホーム画面に追加したときのアイコンもある
 - Discord から: `/web` でリンクを表示（`public:true` でチャンネルに貼れる）。登録・期限前の通知・まとめ投稿・一覧・
@@ -95,6 +107,8 @@ TIMEZONE=Asia/Tokyo            # 期限を解釈するタイムゾーン（省�
 GUILD_ID=123456789012345678   # 省略するとグローバル登録（反映まで最大1時間）
 ```
 
+`GUILD_ID` を指定すると、そのサーバーにはすぐ反映されるように登録し、DM で使う分（`/hw` など）は「サーバー以外」としてグローバルに登録します（そのサーバーで同じコマンドが二重に出ないように）。ボットを自分のアカウントに追加して、ボットのいない**ほかのサーバー**でも使いたいときは、`GUILD_ID` を外してください。
+
 ### Bot の権限設定
 
 Discord Developer Portal → OAuth2 → URL Generator で以下を有効化:
@@ -107,6 +121,8 @@ Discord Developer Portal → OAuth2 → URL Generator で以下を有効化:
 - Manage Events（Discord イベント連携を使う場合）
 - Manage Roles（課題通知ロール `/hw role setup` を使う場合）
 
+**自分のアカウントに追加（ユーザーインストール）して使う場合:** Discord Developer Portal → Installation → Installation Contexts で **User Install** をオンにし、スコープに `applications.commands` を入れます。インストール用のリンク（Install Link）から「自分に追加」すると、ボットのいないサーバーや DM でも `/hw` が自分だけの宿題帳として使えます。オフのままでも、ボットと同じサーバーにいればボットとの DM で使えます（ボットは起動時に、使えない設定なら自動で外して登録します）。
+
 ### 起動
 
 ```bash
@@ -117,7 +133,8 @@ cargo run --release
 
 #### 常駐させる場合（systemd の例）
 
-`/etc/systemd/system/discord-task-bot.service`:
+`/etc/systemd/system/task-bot.service`（サービス名 `task-bot` の例。好きな名前でよいですが、
+自動デプロイの `task-bot-deploy.service` に書くサービス名と同じにしてください）:
 
 ```ini
 [Unit]
@@ -139,21 +156,23 @@ WantedBy=multi-user.target
 ```bash
 cargo build --release                       # ログインしたターミナルでビルド
 sudo systemctl daemon-reload
-sudo systemctl enable --now discord-task-bot
-journalctl -u discord-task-bot -f           # ログ確認
+sudo systemctl enable --now task-bot
+journalctl -u task-bot -f                   # ログ確認
 ```
 
-更新するとき:
+更新するとき（下の自動デプロイを設定していれば、master にマージするだけで自動で行われます）:
 
 ```bash
-git pull && cargo build --release && sudo systemctl restart discord-task-bot
+git pull && cargo build --release && sudo systemctl restart task-bot
 ```
+
+サービス名を忘れたときは `systemctl list-units --type=service | grep -i bot` で探せます。
 
 `ExecStart` に `start.sh` を指定することもできます。その場合は `~/.cargo/bin` の cargo を探してビルドし、
 ビルドできなければビルド済みのボットをそのまま起動します。
 
 起動に何度も失敗して「start request repeated too quickly」で止まったときは、原因を直してから
-`sudo systemctl reset-failed discord-task-bot && sudo systemctl start discord-task-bot` で再開できます。
+`sudo systemctl reset-failed task-bot && sudo systemctl start task-bot` で再開できます。
 
 `.env` と `tasks.db` は `WorkingDirectory` から読み書きされます。
 
@@ -221,6 +240,46 @@ journalctl -u task-bot-deploy                 # デプロイのログ
 
 `WEB_BASE_URL` と Developer Portal の Redirects は**完全に一致**させてください（http/https、ドメイン、末尾 `/auth/callback`）。
 
+### CLI（`hw` コマンド）・AI から使う
+
+Web ダッシュボードを有効にすると、パソコンのコマンド `hw` から宿題を登録・完了・一覧できます。
+Claude Code などの AI にコマンドを実行させれば、「明日の数学のワーク p.10 を登録して」と頼むだけで登録できます。
+
+1. Web の設定画面の **API トークン（CLI 用）** で、名前（例: ノート PC）を付けてトークンを発行する（トークンは発行したときだけ表示されます）
+2. CLI をインストールしてログインする（Rust が必要です）
+   ```bash
+   cargo install --locked --git https://github.com/okonomiyak/discord_task_bot hw-cli
+   hw login --url https://hw.example.com    # トークンを聞かれたら貼り付け
+   hw use クラス                              # サーバーが複数あるとき（hw use 自分だけ で自分だけの宿題）
+   ```
+3. 使う
+   ```bash
+   hw todo                                      # 自分がまだ終わっていない宿題（自分だけの分も）
+   hw list                                      # これからの宿題（--exam でテスト、--past で期限切れ）
+   hw add 数学 "ワーク p.10-15" 明日 --memo "答え合わせまで"
+   hw add 英語 "単語テスト Unit5" "金曜 10:40" --exam
+   hw add 塾 "英単語 100個" 金曜 --private         # 自分だけの宿題（他の人には見えない）
+   hw me --summary 7:30 --quiet 土日             # 自分の設定（DM のまとめ・送らない曜日）
+   hw done 12 13                                # 完了（hw undo で取り消し）
+   hw edit 12 --due 金曜
+   hw delete 12 --yes
+   hw search 単語
+   hw list --json                               # AI やスクリプト向けの JSON
+   ```
+   `hw --help`・`hw add --help` で使い方が出ます。設定ファイルの代わりに環境変数 `HW_URL`・`HW_TOKEN`・`HW_GUILD` も使えます。
+
+AI（Claude Code など）に使わせるときは、AI への指示（`CLAUDE.md` など）に次のように書いておくと便利です。
+
+```markdown
+宿題の管理には `hw` コマンドを使う（`hw --help` で使い方）。一覧は `hw todo --json` / `hw list --json`、
+登録は `hw add <科目> <内容> <期限> [--memo ...] [--exam]`、完了は `hw done <ID>`。削除は確認してから。
+```
+
+- トークンを知っている人はあなたとして宿題を操作できます。人に見せず、要らなくなったら設定画面で削除してください
+- DB にはトークンのハッシュ（SHA-256）だけを保存し、平文は保存しません。1人 10 個まで
+- 使えるのは、発行時に入っていたサーバーのうち、今もメンバーであるサーバーだけです
+- トークンの発行・削除はブラウザでログインしているときだけできます（トークンから新しいトークンは作れません）
+
 ### 二重起動の防止
 
 同じデータベースを使うボットを2つ起動すると、1回のコマンドが2回実行されてしまいます（宿題が2件登録されるなど）。
@@ -235,7 +294,7 @@ kill <PID>
 ### 開発
 
 ```bash
-cargo fmt && cargo clippy --all-targets && cargo test
+cargo fmt --all && cargo clippy --workspace --all-targets && cargo test --workspace
 ```
 
 GitHub Actions で push / PR ごとに同じチェックが走ります。
@@ -246,8 +305,8 @@ GitHub Actions で push / PR ごとに同じチェックが走ります。
 
 | コマンド | 説明 |
 |---------|------|
-| `/hw add subject title due [memo]` | 宿題を登録する。`subject` は過去に使った科目が候補に出る |
-| `/hw todo [subject]` | 自分が未完了の宿題（直近1週間の期限切れも含む）。自分にだけ表示 |
+| `/hw add subject title due [memo] [private]` | 宿題を登録する。`subject` は過去に使った科目が候補に出る。`private:true` で自分だけの宿題（他の人には見えず、チャンネルにも投稿されない） |
+| `/hw todo [subject]` | 自分が未完了の宿題（直近1週間の期限切れも含む）。自分だけの宿題も含む。自分にだけ表示。DM では、入っているサーバーの宿題もまとめて表示 |
 | `/hw list [subject] [past]` | これからの宿題一覧と完了人数。`past:true` で期限が過ぎたもの |
 | `/hw done id` / `/hw undo id` | 自分の分を完了にする／取り消す。`id` は入力すると候補が出る |
 | `/hw view id` | 詳細と完了した人（テストも可） |
@@ -264,6 +323,9 @@ GitHub Actions で push / PR ごとに同じチェックが走ります。
 | `/hw notify [timing]` | 自分への DM 通知のタイミング（オフ / 1時間前〜1週間前） |
 | `/hw role setup [role]` | 課題通知ロールを作成（または既存ロールを指定）し、「🔔 通知を受け取る／🔕 受け取らない」ボタンを投稿。要「ロールの管理」権限 |
 | `/hw role remove` | 課題通知ロールのメンションをやめる（ロール自体は残る） |
+| `/hw me [remind] [summary] [quiet]` | 自分の設定（自分にだけ表示）。`remind` 自分だけの宿題・テストの DM 通知（初期値: 1日前）、`summary` 毎日のまとめを DM で受け取る時刻（例: `7:30`、`オフ`）、`quiet` DM を送らない曜日（例: `土日` `平日` `月,水` `なし`） |
+
+**DM・自分のアカウントに追加して使うとき:** `/hw add`・`list`・`exam`・`repeat`・`view`・`edit`・`delete`・`copy`・`share`・`stats` は自分だけの宿題・テストを扱います（`todo`・`share`・`stats` は入っているサーバーの分も含む）。`/hw settings`・`notify`・`role` はボットのいるサーバーでだけ使えます。
 
 **課題通知ロール**を設定すると、毎日のまとめ投稿（載せるものがある日だけ）でそのロールをメンションします。`/hw settings mention:登録・期限前の通知・まとめ投稿`（Web の設定画面でも可）にすると、宿題・テストの登録（Discord・Web とも）と期限前のチャンネル通知でも鳴らします。メッセージで鳴らすのはこのロールだけで、宿題のタイトルなどに書かれた他のメンションでは通知されません。ボタンで付け外しするには、ボットのロールが通知ロールより上にある必要があります（`/hw role setup` で作ったロールは自動的にそうなります）。
 
@@ -355,7 +417,7 @@ tasks
 ├── discord_event_id
 └── overdue_notified (期限切れ通知済みフラグ)
 
-homework
+homework（自分だけの宿題は guild_id が「u + ユーザー ID」）
 ├── id, guild_id, channel_id, created_by
 ├── subject, title, description
 ├── due_date, created_at (UNIX 秒)
@@ -364,7 +426,9 @@ homework
 hw_progress      … 人ごとの完了 (homework_id, user_id, done_at)
 hw_repeats       … 毎週の宿題 (weekday, time, last_due …)
 hw_settings      … サーバーごとの設定
-hw_dm_settings   … 個人の DM 通知設定
+hw_dm_settings   … 個人の DM 通知設定（サーバーごと）
+user_settings    … 自分の設定（自分だけの宿題の DM 通知・まとめ・送らない曜日）
+api_tokens       … CLI 用の API トークン（ハッシュだけを保存）
 hw_sent          … 送信済み通知 (homework_id, target, remind_before)
 
 reminders
