@@ -189,17 +189,62 @@ pub struct WebGuild {
     pub can_manage: bool,
 }
 
-/// ログイン中のユーザー（API ハンドラの引数にすると未ログインは 401 になる）
+/// ログイン中のユーザー（API ハンドラの引数にすると未ログインは 401 になる）。
+/// ブラウザはログインの Cookie、CLI などは `Authorization: Bearer <API トークン>` で認証する
 pub struct Auth {
     pub user_id: String,
     pub username: String,
     pub avatar: Option<String>,
     pub guilds: Vec<WebGuild>,
+    /// 自分だけのスペース（本人だけが見られる、自分だけの宿題・テストの置き場所）
+    pub personal: WebGuild,
+    /// API トークンで認証した（トークンの発行・削除はブラウザからだけにする）
+    pub via_token: bool,
+}
+
+/// 自分だけのスペースを、サーバーと同じ形で扱う
+fn personal_guild(user_id: &str) -> WebGuild {
+    WebGuild {
+        id: crate::models::personal_space(user_id),
+        name: crate::models::PERSONAL_NAME.to_string(),
+        icon: None,
+        can_manage: true,
+    }
+}
+
+/// API トークンの先頭に付ける文字（見分けやすくするため）
+pub const TOKEN_PREFIX: &str = "hwb_";
+
+/// 新しい API トークン（平文。DB にはハッシュだけを保存する）
+pub fn new_api_token() -> String {
+    format!("{TOKEN_PREFIX}{}", random_token())
+}
+
+/// API トークンのハッシュ（SHA-256 の 16 進）
+pub fn hash_token(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
 }
 
 impl Auth {
-    /// アクセスできるサーバーか確認する（ログイン時に入っていて、今もボットがいる）
+    /// アクセスできるサーバーか確認する（ログイン時に入っていて、今もボットがいる）。
+    /// 自分だけのスペースは本人だけがアクセスできる
     pub fn guild(&self, state: &AppState, guild_id: &str) -> Result<&WebGuild, ApiError> {
+        if guild_id == self.personal.id {
+            return Ok(&self.personal);
+        }
         self.guilds
             .iter()
             .find(|g| g.id == guild_id)
@@ -215,6 +260,30 @@ impl FromRequestParts<AppState> for Auth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(token) = bearer(&parts.headers) {
+            let token = state
+                .db
+                .api_token_use(hash_token(token))
+                .await?
+                .ok_or_else(ApiError::unauthorized)?;
+            // トークンは長く使われるので、発行時のサーバーのうち今もメンバーのものだけにする
+            let snapshot: Vec<WebGuild> =
+                serde_json::from_str(&token.guilds_json).unwrap_or_default();
+            let mut guilds = Vec::new();
+            for g in snapshot {
+                if state.discord.member(&g.id, &token.user_id).await.is_some() {
+                    guilds.push(g);
+                }
+            }
+            return Ok(Self {
+                personal: personal_guild(&token.user_id),
+                user_id: token.user_id,
+                username: token.username,
+                avatar: token.avatar,
+                guilds,
+                via_token: true,
+            });
+        }
         let sid = cookie(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
         let session = state
             .db
@@ -222,10 +291,12 @@ impl FromRequestParts<AppState> for Auth {
             .await?
             .ok_or_else(ApiError::unauthorized)?;
         Ok(Self {
+            personal: personal_guild(&session.user_id),
             user_id: session.user_id,
             username: session.username,
             avatar: session.avatar,
             guilds: serde_json::from_str(&session.guilds_json).unwrap_or_default(),
+            via_token: false,
         })
     }
 }

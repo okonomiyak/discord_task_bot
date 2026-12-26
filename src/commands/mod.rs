@@ -80,6 +80,40 @@ macro_rules! require_guild {
     };
 }
 
+/// ボットがいるサーバーで使ったときだけ続ける（サーバーの設定など）
+macro_rules! require_bot_guild {
+    ($ctx:expr) => {
+        match bot_guild($ctx) {
+            Some(id) => id.to_string(),
+            None => {
+                reply_ephemeral(
+                    $ctx,
+                    "このコマンドは、ボットがいるサーバーで使ってください（自分の設定は `/hw me`）。",
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    };
+}
+
+/// コマンドを使ったのが、ボットのいるサーバーならその ID。
+/// DM や、自分のアカウントに追加したボットをボットのいないサーバーで使ったときは None
+/// （そのときは自分だけのスペースを使う）
+fn bot_guild(ctx: Context<'_>) -> Option<GuildId> {
+    let gid = ctx.guild_id()?;
+    if let poise::Context::Application(a) = ctx {
+        let owners = &a.interaction.authorizing_integration_owners.0;
+        if !owners.is_empty() {
+            let installed = owners.iter().any(|o| {
+                matches!(o, serenity::AuthorizingIntegrationOwner::GuildInstall(Some(g)) if *g == gid)
+            });
+            return installed.then_some(gid);
+        }
+    }
+    Some(gid)
+}
+
 /// 期限を検証・正規化する（`明日` `金曜` `12/5 13:00` なども可）。
 /// 不正な書式ならエラーを返信して呼び出し元を return させる
 macro_rules! require_valid_due {
@@ -299,10 +333,13 @@ pub fn web_button(base: Option<&str>, guild_id: Option<&str>, tab: WebTab) -> Op
     base.map(|b| CreateButton::new_link(dashboard_url(b, guild_id, tab)).label("Web で開く"))
 }
 
-/// コマンドを実行したサーバーの「Web で開く」ボタン
+/// コマンドを使った場所の「Web で開く」ボタン（DM などでは自分だけのスペース）
 fn ctx_web_button(ctx: Context<'_>, tab: WebTab) -> Option<CreateButton> {
-    let guild_id = ctx.guild_id().map(|g| g.to_string());
-    web_button(ctx.data().web_url.as_deref(), guild_id.as_deref(), tab)
+    let space = match bot_guild(ctx) {
+        Some(g) => g.to_string(),
+        None => crate::models::personal_space(&ctx.author().id.to_string()),
+    };
+    web_button(ctx.data().web_url.as_deref(), Some(&space), tab)
 }
 
 /// ボタンを1行に並べる（ボタンがなければ行なし。Option も Vec も渡せる）
@@ -336,8 +373,11 @@ pub async fn web(
         .await?;
         return Ok(());
     };
-    let guild_id = ctx.guild_id().map(|g| g.to_string());
-    let url = dashboard_url(base, guild_id.as_deref(), WebTab::Todo);
+    let space = match bot_guild(ctx) {
+        Some(g) => g.to_string(),
+        None => crate::models::personal_space(&ctx.author().id.to_string()),
+    };
+    let url = dashboard_url(base, Some(&space), WebTab::Todo);
     let embed = CreateEmbed::new()
         .title("Web ダッシュボード")
         .url(&url)
@@ -347,6 +387,7 @@ pub async fn web(
              ・自分が終わっていない宿題と近いテストの確認\n\
              ・ワンタップで完了 / 取り消し、登録・編集・削除\n\
              ・カレンダー表示、検索、達成率\n\
+             ・自分だけの宿題（他の人には見えない）\n\
              ・通知やまとめ投稿の設定",
         )
         .footer(CreateEmbedFooter::new("ログインは 7 日間有効です"));
@@ -373,6 +414,19 @@ pub use task::{delete_event, sync_event, task};
 /// コマンド一覧と使い方を表示する
 #[poise::command(slash_command)]
 pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
+    let (embed, hw_embed) = help_embeds();
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .embed(hw_embed)
+            .components(link_row(ctx_web_button(ctx, WebTab::Todo))),
+    )
+    .await?;
+    Ok(())
+}
+
+/// /help の 2 つの Embed（タスク、宿題）
+fn help_embeds() -> (CreateEmbed, CreateEmbed) {
     let embed = CreateEmbed::new()
         .title("📖 タスクボット コマンド一覧")
         .colour(Colour(0x5865F2))
@@ -456,12 +510,24 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
         );
 
     let hw_embed = CreateEmbed::new()
-        .title("📚 宿題コマンド（課題はみんなで共有、完了は自分ごと）")
+        .title("📚 宿題コマンド（サーバーではみんなで共有、完了は自分ごと）")
         .colour(Colour(0x9B59B6))
         .field(
             "/hw add",
             "宿題を登録する\n\
-             `subject` 科目 / `title` 内容 / `due` 期限 / `memo` メモ",
+             `subject` 科目 / `title` 内容 / `due` 期限 / `memo` メモ\n\
+             `private:true` で自分だけの宿題（他の人には見えない）",
+            false,
+        )
+        .field(
+            "自分だけで使う（DM・自分のアカウントに追加）",
+            "ボットとの DM などでは /hw が自分だけの宿題帳になる。\n\
+             DM の /hw todo は、入っているサーバーの宿題もまとめて表示",
+            false,
+        )
+        .field(
+            "/hw me",
+            "自分の設定: 自分だけの宿題の DM 通知・毎日のまとめ（DM）・DM を送らない曜日",
             false,
         )
         .field(
@@ -514,7 +580,7 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
         )
         .field(
             "/hw notify",
-            "自分が未完了の宿題を期限前に DM で知らせてもらう",
+            "このサーバーの、自分が未完了の宿題を期限前に DM で知らせてもらう",
             false,
         )
         .field(
@@ -534,20 +600,33 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
             false,
         );
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .embed(hw_embed)
-            .components(link_row(ctx_web_button(ctx, WebTab::Todo))),
-    )
-    .await?;
-    Ok(())
+    (embed, hw_embed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::Homework;
+
+    /// Discord の Embed の上限: フィールド 25 個・値 1024 文字・1 メッセージの合計 6000 文字
+    #[test]
+    fn help_fits_discord_limits() {
+        let (a, b) = help_embeds();
+        let mut total = 0;
+        for embed in [a, b] {
+            let v = serde_json::to_value(embed).unwrap();
+            let fields = v["fields"].as_array().unwrap();
+            assert!(fields.len() <= 25);
+            total += v["title"].as_str().unwrap_or("").chars().count();
+            for f in fields {
+                let name = f["name"].as_str().unwrap().chars().count();
+                let value = f["value"].as_str().unwrap().chars().count();
+                assert!(name <= 256 && value <= 1024, "{f}");
+                total += name + value;
+            }
+        }
+        assert!(total <= 6000, "合計 {total} 文字");
+    }
 
     #[test]
     fn builds_dashboard_urls() {

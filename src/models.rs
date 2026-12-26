@@ -209,9 +209,30 @@ pub struct Homework {
     pub repeat_id: Option<i64>,
 }
 
+/// 自分だけの宿題・テストを入れる「自分だけのスペース」の ID。
+/// サーバー ID の代わりに guild_id に入れる。サーバー ID は数字だけなので、先頭の `u` で見分けられる
+pub fn personal_space(user_id: &str) -> String {
+    format!("u{user_id}")
+}
+
+/// 自分だけのスペースなら、その持ち主のユーザー ID
+pub fn personal_owner(space: &str) -> Option<&str> {
+    space
+        .strip_prefix('u')
+        .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 自分だけのスペースの表示名
+pub const PERSONAL_NAME: &str = "自分だけ";
+
 impl Homework {
     pub fn is_done_by(&self, user_id: &str) -> bool {
         self.done_by.iter().any(|u| u == user_id)
+    }
+
+    /// 自分だけの宿題・テストなら、その持ち主のユーザー ID
+    pub fn owner(&self) -> Option<&str> {
+        personal_owner(&self.guild_id)
     }
 
     /// 一覧などで使う「科目｜タイトル」形式の表示名（テストは 📝 付き）
@@ -340,6 +361,99 @@ impl HwSettings {
     }
 }
 
+/// 個人の設定（DM で届く通知とまとめ）
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserSettings {
+    pub user_id: String,
+    /// 自分だけの宿題・テストを DM で知らせるタイミング（期限の何秒前か、None でオフ。初期値 1日前）
+    pub remind_before: Option<i64>,
+    /// 毎日のまとめを DM で受け取る時刻 `HH:MM`（None でオフ。初期値オフ）
+    pub summary_time: Option<String>,
+    /// DM を送らない曜日（ビット。月曜 = 1 << 0 … 日曜 = 1 << 6）
+    pub quiet_days: u8,
+    /// 最後にまとめを送った日 `YYYY-MM-DD`
+    pub last_summary_date: Option<String>,
+}
+
+impl UserSettings {
+    pub const DEFAULT_REMIND_BEFORE: i64 = 24 * 3600;
+
+    pub fn default_for(user_id: String) -> Self {
+        Self {
+            user_id,
+            remind_before: Some(Self::DEFAULT_REMIND_BEFORE),
+            summary_time: None,
+            quiet_days: 0,
+            last_summary_date: None,
+        }
+    }
+
+    /// その曜日（0 = 月曜）は DM を送らない日か
+    pub fn is_quiet(&self, weekday_from_monday: u32) -> bool {
+        weekday_from_monday < 7 && self.quiet_days & (1 << weekday_from_monday) != 0
+    }
+}
+
+/// 個人の設定で変更する項目（None は変更しない）
+#[derive(Debug, Default)]
+pub struct UserSettingsPatch {
+    pub remind_before: Option<Option<i64>>,
+    pub summary_time: Option<Option<String>>,
+    pub quiet_days: Option<u8>,
+}
+
+/// 「土日」「月,水」「平日」などを曜日のビットにする（なし・オフは 0）。解釈できなければ None
+pub fn parse_quiet_days(input: &str) -> Option<u8> {
+    let s = input.trim();
+    if matches!(s, "" | "なし" | "オフ" | "off" | "OFF" | "none") {
+        return Some(0);
+    }
+    let mut bits = 0u8;
+    let mut rest = s;
+    while !rest.is_empty() {
+        // 「平日」「週末」はまとめて、「曜日」「曜」は読み飛ばす（「土曜日」の「日」を日曜と読まない）
+        if let Some(r) = rest.strip_prefix("平日") {
+            bits |= 0b001_1111;
+            rest = r;
+            continue;
+        }
+        if let Some(r) = rest.strip_prefix("週末") {
+            bits |= 0b110_0000;
+            rest = r;
+            continue;
+        }
+        if let Some(r) = rest
+            .strip_prefix("曜日")
+            .or_else(|| rest.strip_prefix('曜'))
+        {
+            rest = r;
+            continue;
+        }
+        let c = rest.chars().next()?;
+        match WEEKDAYS_JA.iter().position(|w| w.starts_with(c)) {
+            Some(i) => bits |= 1 << i,
+            None if matches!(c, ',' | '、' | '・' | ' ' | '　' | '/' | 'と') => {}
+            None => return None,
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    Some(bits)
+}
+
+/// 曜日のビットを「土・日」のような表示にする（0 は「なし」）
+pub fn format_quiet_days(bits: u8) -> String {
+    if bits & 0x7f == 0 {
+        return "なし".to_string();
+    }
+    WEEKDAYS_JA
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| bits & (1 << i) != 0)
+        .map(|(_, w)| *w)
+        .collect::<Vec<_>>()
+        .join("・")
+}
+
 /// `/hw settings` で変更する項目（None は変更しない）
 #[derive(Debug, Default)]
 pub struct HwSettingsPatch {
@@ -352,4 +466,39 @@ pub struct HwSettingsPatch {
     pub notify_role_id: Option<Option<String>>,
     pub hide_link_previews: Option<bool>,
     pub mention_all: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_spaces_are_told_apart_from_servers() {
+        assert_eq!(personal_space("123"), "u123");
+        assert_eq!(personal_owner("u123"), Some("123"));
+        // サーバー ID（数字だけ）や、形の違うものは自分だけのスペースではない
+        assert_eq!(personal_owner("123"), None);
+        assert_eq!(personal_owner("u"), None);
+        assert_eq!(personal_owner("u12a"), None);
+        assert_eq!(personal_owner("uu1"), None);
+    }
+
+    #[test]
+    fn parses_quiet_days() {
+        let sat_sun = (1 << 5) | (1 << 6);
+        assert_eq!(parse_quiet_days("土日"), Some(sat_sun));
+        assert_eq!(parse_quiet_days("土曜日と日曜日"), Some(sat_sun));
+        assert_eq!(parse_quiet_days("土曜日"), Some(1 << 5));
+        assert_eq!(parse_quiet_days("週末"), Some(sat_sun));
+        assert_eq!(parse_quiet_days("月、水・金"), Some(0b001_0101));
+        assert_eq!(parse_quiet_days("平日"), Some(0b001_1111));
+        assert_eq!(parse_quiet_days("なし"), Some(0));
+        assert_eq!(parse_quiet_days("毎週"), None);
+        assert_eq!(format_quiet_days(sat_sun), "土・日");
+        assert_eq!(format_quiet_days(0), "なし");
+
+        let mut s = UserSettings::default_for("1".into());
+        s.quiet_days = sat_sun;
+        assert!(s.is_quiet(5) && s.is_quiet(6) && !s.is_quiet(0));
+    }
 }

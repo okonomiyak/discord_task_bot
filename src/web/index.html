@@ -121,6 +121,7 @@
   .help .toc a { font-size: 13px; padding: 3px 8px; border: 1px solid var(--border); text-decoration: none; color: var(--text); background: var(--surface); }
   @media (max-width: 420px) { .help dl { grid-template-columns: 1fr; gap: 2px; } .help dd { margin-bottom: 6px; } }
   .panel .hint { font-size: 12px; }
+  .token-box { display: block; padding: 10px; background: var(--bg); border: 1px solid var(--border); font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; white-space: pre-wrap; user-select: all; }
   .row2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
   .field input, .field select, .field textarea { min-width: 0; width: 100%; }
   @media (max-width: 420px) { .row2 { grid-template-columns: 1fr; } }
@@ -161,6 +162,10 @@
   .field input, .field textarea, .field select { color: var(--text); padding: 9px 10px; border: 1px solid var(--border); border-radius: 0; background: var(--bg); font-weight: 400; font-size: 16px; }
   .field .toggle { white-space: nowrap; color: var(--text); font-weight: 400; font-size: 15px; }
   .field .toggle input[type=checkbox] { width: auto; flex: none; padding: 0; }
+  .row.days { flex-wrap: wrap; gap: 6px 8px; }
+  .row.days input[type=checkbox] { margin: 0; }
+  .row.days .toggle { gap: 4px; }
+  .private-toggle { font-size: 14px; color: var(--text); }
   .field textarea { min-height: 70px; resize: vertical; }
   .quick { display: flex; flex-wrap: wrap; gap: 6px; }
   .quick button { border: 1px solid var(--border); background: var(--surface-2); border-radius: 0; padding: 3px 10px; font-size: 13px; cursor: pointer; }
@@ -298,6 +303,9 @@
       <button type="button" data-kind="exam">テスト</button>
       <button type="button" data-kind="task">タスク</button>
     </div>
+    <label class="toggle private-toggle" id="private-wrap">
+      <input type="checkbox" id="private"> 自分だけ（他の人には見えず、Discord にも投稿されない）
+    </label>
     <label class="field" data-for="hw">科目
       <input name="subject" list="subjects" maxlength="30" placeholder="例: 数学" autocomplete="off">
       <datalist id="subjects"></datalist>
@@ -371,6 +379,11 @@ async function api(path, opts = {}) {
   return data;
 }
 const g = (p) => `/api/guilds/${state.guild}${p}`;
+/// 自分だけのスペース（自分だけの宿題・テストの置き場所）
+function personalId() { return state.me?.personal?.id || ""; }
+function isPersonal() { return !!state.guild && state.guild === personalId(); }
+/// サーバーを見ているときは、自分だけの分もいっしょに取る（やること・カレンダー・検索）
+function withPersonal() { return isPersonal() ? "" : "&with_personal=1"; }
 
 // ── 表示ヘルパー ─────────────────────────────────────────────────────
 function el(tag, attrs = {}, ...children) {
@@ -425,7 +438,7 @@ function shareText(homework, exams) {
   }
   return out.join("\n");
 }
-async function copyText(text) {
+async function copyText(text, done = "コピーしました。LINE などに貼り付けられます") {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -435,7 +448,7 @@ async function copyText(text) {
     const ok = document.execCommand("copy"); ta.remove();
     if (!ok) { toast("コピーできませんでした"); return; }
   }
-  toast("コピーしました。LINE などに貼り付けられます");
+  toast(done);
 }
 /// 「テキストでコピー」ボタン（何もなければ出さない）
 function copyButton(homework, exams) {
@@ -507,17 +520,17 @@ function hwCard(hw) {
   return el("div", { class: `card subj-card ${hw.done_by_me ? "done" : ""}`, style: `--h:${subjectHue(hw.subject)}` },
     check,
     el("div", { class: "body" },
-      subjectHead(hw.subject, isExam ? "テスト" : null, hw.repeat ? "毎週" : null),
+      subjectHead(hw.subject, isExam ? "テスト" : null, hw.repeat ? "毎週" : null, hw.personal ? "自分だけ" : null),
       el("span", { class: "title block" }, hw.title),
       hw.memo ? el("div", { class: "memo" }, ...linkify(hw.memo)) : null,
       el("div", { class: "meta" },
         dueEl(hw.due_unix, isExam ? "日時" : "期限"),
-        isExam ? null : el("button", {
+        isExam || hw.personal ? null : el("button", {
           type: "button", class: "done-btn", disabled: hw.done_count === 0,
           title: "完了した人を見る", "aria-expanded": "false",
           onclick: (e) => toggleDoneBy(e.currentTarget, hw),
         }, `完了 ${hw.done_count}人`),
-        isExam ? null : classRate(hw),
+        isExam || hw.personal ? null : classRate(hw),
         // 押すと Google カレンダーの「予定を作成」画面が開き、保存したときだけ追加される
         hw.gcal_url ? el("a", { class: "gcal", href: hw.gcal_url, target: "_blank", rel: "noopener noreferrer",
           title: "Google カレンダーの予定作成画面を開く（保存したときだけ追加されます）" }, "カレンダーに追加") : null,
@@ -624,8 +637,8 @@ function statsCard(st) {
 
 async function viewTodo(v) {
   const [list, exams, st] = await Promise.all([
-    api(g("/homework?scope=todo")),
-    api(g("/homework?scope=upcoming&kind=exam")),
+    api(g(`/homework?scope=todo${withPersonal()}`)),
+    api(g(`/homework?scope=upcoming&kind=exam${withPersonal()}`)),
     api(g(`/stats?period=${state.statsPeriod}`)),
   ]);
   const now = Date.now() / 1000;
@@ -649,7 +662,8 @@ async function viewHw(v, kind) {
   const scope = state.past ? "past" : "upcoming";
   const list = await api(g(`/homework?scope=${scope}&kind=${kind}`));
   const copy = kind === "exam" ? copyButton([], list) : copyButton(list, []);
-  v.append(el("div", { class: "toolbar" }, el("span", {}, kind === "exam" ? "テストの予定" : "みんなの宿題"),
+  const label = isPersonal() ? (kind === "exam" ? "自分だけのテスト" : "自分だけの宿題") : (kind === "exam" ? "テストの予定" : "みんなの宿題");
+  v.append(el("div", { class: "toolbar" }, el("span", {}, label),
     el("div", { class: "toolbar-right" }, pastToggle(), copy)));
   if (!list.length) v.append(empty(kind === "exam" ? "テストの予定はありません" : "宿題はありません。＋ から追加できます"));
   v.append(cardList(list, hwCard));
@@ -670,7 +684,10 @@ async function viewCalendar(v) {
   const start = new Date(first); start.setDate(1 - ((first.getDay() + 6) % 7)); // 月曜はじまり
   const end = new Date(start); end.setDate(start.getDate() + 42);
   const q = `scope=range&from=${ymd(start)}&until=${ymd(end)}`;
-  const [hw, tasks] = await Promise.all([api(g(`/homework?${q}`)), api(g(`/tasks?${q}`))]);
+  const [hw, tasks] = await Promise.all([
+    api(g(`/homework?${q}${withPersonal()}`)),
+    isPersonal() ? [] : api(g(`/tasks?${q}`)),
+  ]);
 
   const byDay = {};
   for (const h of hw) (byDay[h.due.slice(0, 10)] ||= []).push({ type: h.kind, item: h });
@@ -740,6 +757,7 @@ function viewHelp(v) {
   const sections = [
     ["help-tabs", "画面の見方"],
     ["help-homework", "宿題の操作"],
+    ["help-personal", "自分だけの宿題・自分の設定"],
     ["help-due", "期限の書き方"],
     ["help-notify", "通知と設定"],
     ["help-faq", "よくある質問"],
@@ -759,8 +777,18 @@ function viewHelp(v) {
       ["タスク", "タスク（/task）の一覧。ステータスはその場で変えられる"],
       ["カレンダー", "期限を月ごとに表示。日付を押すとその日の予定。枠線だけの項目はテスト"],
       ["検索", "右上の虫めがね。科目・内容・メモ・タスク名で、過去の分も含めて探せる"],
-      ["設定", "右上のスライダー。サーバーの通知設定・自分への DM 通知・毎週の宿題"],
-      ["＋ボタン", "右下。宿題・テスト・タスクを追加。Discord のチャンネルにも投稿される"],
+      ["設定", "右上のスライダー。サーバーの通知設定・このサーバーの DM 通知・自分の設定・毎週の宿題"],
+      ["＋ボタン", "右下。宿題・テスト・タスクを追加。Discord のチャンネルにも投稿される（「自分だけ」にしたものは投稿されない）"],
+      ["サーバーの切り替え", "左上（PC は左の列）。いちばん下の「自分だけ」を選ぶと、自分だけの宿題・テストだけを見られる"],
+    ])),
+
+    helpSection("help-personal", "自分だけの宿題・自分の設定", defs([
+      ["自分だけの宿題", "＋ボタンで「自分だけ」にチェックを入れて追加する。塾の宿題や自分の予定など、他の人には見えず、Discord にも投稿されない。カードに「自分だけ」と出る"],
+      ["どこに出るか", "サーバーを選んでいるときも、やること・カレンダー・検索に自分の分がいっしょに出る。「自分だけ」を選ぶと自分の分だけになる"],
+      ["Discord では", "/hw add に private:true を付けると自分だけになる。ボットとの DM や、ボットを自分のアカウントに追加して使うときは、/hw のコマンドがすべて自分だけの宿題になる"],
+      ["DM の /hw todo", "自分だけの宿題と、自分が入っているサーバーのまだ終わっていない宿題をまとめて出す"],
+      ["自分の設定", "設定画面の「自分の設定」か Discord の /hw me。自分だけの宿題の DM 通知のタイミング、毎日のまとめを DM で受け取る時刻、DM を送らない曜日を決められる"],
+      ["送らない曜日", "その曜日に当たる DM の通知は、前の日の 22:00 に送る。毎日のまとめ（DM）もその曜日は送らない"],
     ])),
 
     helpSection("help-homework", "宿題の操作", defs([
@@ -818,21 +846,24 @@ function viewHelp(v) {
         ["/hw repeat add ・ list ・ delete", "毎週の宿題"],
         ["/hw stats", "自分の達成率（public:true でみんなに見せる）"],
         ["/hw settings", "サーバーの通知設定"],
-        ["/hw notify", "自分への DM 通知"],
+        ["/hw notify", "このサーバーの宿題の DM 通知"],
         ["/hw role setup ・ remove", "課題通知ロール（ロールの管理権限が必要）"],
+        ["/hw add ... private:true", "自分だけの宿題として登録（/hw exam add・/hw repeat add も同じ）"],
+        ["/hw me", "自分の設定（DM の通知・毎日のまとめ・送らない曜日）"],
         ["/task add ・ list ・ search ・ view", "タスクの登録・一覧・検索・詳細"],
         ["/task status ・ assign ・ edit ・ delete", "ステータス変更・担当者・編集・削除"],
         ["/web", "このサイトのリンクを表示（public:true でみんなに見せる）"],
         ["/help", "コマンド一覧を Discord に表示"],
       ]),
-      el("p", { class: "hint" }, "登録・通知・まとめ投稿・一覧のメッセージにある「Web で開く」ボタンからも、このサイトのそのサーバーの画面に直接来られます。")),
+      el("p", { class: "hint" }, "登録・通知・まとめ投稿・一覧のメッセージにある「Web で開く」ボタンからも、このサイトのそのサーバーの画面に直接来られます。"),
+      el("p", { class: "hint" }, "パソコンのコマンド（hw）からも、登録・完了・一覧ができます。Claude Code などの AI に実行させることもできます。設定画面の「API トークン（CLI 用）」でトークンを発行して使います。")),
   );
 }
 
 // ── 検索 ─────────────────────────────────────────────────────────────
 async function showSearchResults(box, q) {
   if (!q.trim()) { box.replaceChildren(empty("科目・内容・メモ・タスク名で探せます（期限が過ぎたものも含みます）")); return; }
-  const r = await api(g(`/search?q=${encodeURIComponent(q.trim())}`));
+  const r = await api(g(`/search?q=${encodeURIComponent(q.trim())}${withPersonal()}`));
   if (q !== state.searchQ) return; // 入力が変わっていたら古い結果は捨てる
   const parts = [];
   if (r.homework.length) parts.push(el("div", { class: "section-title" }, `宿題・テスト（${r.homework.length}）`), cardList(r.homework, hwCard));
@@ -879,59 +910,100 @@ async function saveSettings(path, method, body, btn) {
   catch (err) { toast(err.message); btn.disabled = false; }
 }
 
+/// 自分の設定（/hw me と同じ。DM で届く通知とまとめ、送らない曜日）
+function mySettingsPanel(s) {
+  const remind = remindSelect("my_remind", s.remind_choices, s.remind_before);
+  const summaryOn = el("input", { type: "checkbox", checked: !!s.summary_time });
+  const summaryTime = el("input", { type: "time", value: s.summary_time || "07:30", disabled: !s.summary_time });
+  summaryOn.addEventListener("change", () => { summaryTime.disabled = !summaryOn.checked; });
+  const days = WEEKDAY_NAMES.map((name, i) => el("input", { type: "checkbox", checked: s.quiet_days.includes(i), "aria-label": name }));
+  const save = el("button", { type: "button", class: "btn primary" }, "保存");
+  save.addEventListener("click", async () => {
+    save.disabled = true;
+    try {
+      await api("/api/me/settings", { method: "PATCH", body: {
+        remind_before: Number(remind.value),
+        summary_time: summaryOn.checked ? summaryTime.value : "off",
+        quiet_days: days.flatMap((d, i) => (d.checked ? [i] : [])),
+      } });
+      toast("保存しました"); render();
+    } catch (err) { toast(err.message); save.disabled = false; }
+  });
+  return el("section", { class: "panel" },
+    el("h2", {}, "自分の設定"),
+    el("span", { class: "hint" }, `DM で届く通知とまとめ。どのサーバーにも関係なく、あなたにだけ届きます。時刻は ${s.timezone}。Discord の /hw me でも変えられます。`),
+    field("自分だけの宿題・テストの DM 通知", remind),
+    field("毎日のまとめ（DM）",
+      el("div", { class: "row" }, el("label", { class: "toggle" }, summaryOn, "オン"), summaryTime),
+      "自分だけの分と、入っているサーバーのまだ終わっていない宿題・近いテスト。何もない日は送りません"),
+    field("DM を送らない曜日",
+      el("div", { class: "row days" }, ...days.map((d, i) => el("label", { class: "toggle" }, d, WEEKDAY_NAMES[i].slice(0, 1)))),
+      "この曜日に当たる通知は、前の日の 22:00 に送ります。まとめもこの曜日は送りません"),
+    el("div", { class: "btns" }, save));
+}
+
 async function viewSettings(v) {
   v.classList.add("settings-grid");
-  const [st, repeats, subjects] = await Promise.all([api(g("/settings")), api(g("/repeats")), api(g("/subjects"))]);
+  // 自分だけのスペースには、サーバーの設定やサーバーごとの DM 通知はない
+  const personal = isPersonal();
+  const [st, repeats, subjects, mine] = await Promise.all([
+    personal ? null : api(g("/settings")), api(g("/repeats")), api(g("/subjects")), api("/api/me/settings"),
+  ]);
   $("#subjects").replaceChildren(...subjects.map((sub) => el("option", { value: sub })));
 
-  // サーバー設定
-  const channel = el("select", { name: "channel_id" },
-    el("option", { value: "", selected: !st.channel_id }, "未設定（宿題を登録したチャンネル）"),
-    ...st.channels.map((c) => el("option", { value: c.id, selected: c.id === st.channel_id }, `# ${c.name}`)));
-  const summaryOn = el("input", { type: "checkbox", checked: !!st.summary_time });
-  const summaryTime = el("input", { type: "time", value: st.summary_time || "21:00", disabled: !st.summary_time });
-  summaryOn.addEventListener("change", () => { summaryTime.disabled = !summaryOn.checked; });
-  const defaultTime = el("input", { type: "time", value: st.default_time });
-  const remind = remindSelect("remind_before", st.remind_choices, st.remind_before);
-  const hidePreviews = el("input", { type: "checkbox", checked: st.hide_link_previews });
-  const mentionAll = el("select", { name: "mention_all" },
-    el("option", { value: "0", selected: !st.mention_all }, "まとめ投稿だけ"),
-    el("option", { value: "1", selected: st.mention_all }, "登録・期限前の通知・まとめ投稿"));
-  const saveServer = el("button", { type: "button", class: "btn primary" }, "保存");
-  saveServer.addEventListener("click", () => saveSettings("/settings", "PATCH", {
-    channel_id: channel.value,
-    remind_before: Number(remind.value),
-    summary_time: summaryOn.checked ? summaryTime.value : "off",
-    default_time: defaultTime.value,
-    hide_link_previews: hidePreviews.checked,
-    mention_all: mentionAll.value === "1",
-  }, saveServer));
-  v.append(el("section", { class: "panel" },
-    el("h2", {}, "サーバーの設定"),
-    el("span", { class: "hint" }, `時刻は ${st.timezone}。サーバーのみんなに反映されます。`),
-    field("通知・まとめ投稿のチャンネル", channel, st.channels.length ? null : "チャンネル一覧を取得できませんでした"),
-    el("div", { class: "row2" },
-      field("期限前のチャンネル通知", remind),
-      field("時刻を省略したときの期限", defaultTime)),
-    field("毎日のまとめ投稿",
-      el("div", { class: "row" }, el("label", { class: "toggle" }, summaryOn, "オン"), summaryTime)),
-    field("本文の URL のカード",
-      el("div", { class: "row" }, el("label", { class: "toggle" }, hidePreviews, "出さない")),
-      "通知や Web から登録したときの投稿で、内容に書かれた URL がカード（プレビュー）に展開されないようにする"),
-    field("課題通知ロール",
-      el("div", {}, st.notify_role ? `@${st.notify_role.name || "（削除されたロール）"}` : "なし"),
-      "作成・変更は Discord の /hw role setup から（ロールの管理権限が必要）"),
-    field("通知ロールをメンションするとき", mentionAll, "まとめ投稿は載せるものがある日だけ。期限前の通知は 22:00〜7:00 には送らない"),
-    el("div", { class: "btns" }, saveServer)));
+  if (!personal) {
+    // サーバー設定
+    const channel = el("select", { name: "channel_id" },
+      el("option", { value: "", selected: !st.channel_id }, "未設定（宿題を登録したチャンネル）"),
+      ...st.channels.map((c) => el("option", { value: c.id, selected: c.id === st.channel_id }, `# ${c.name}`)));
+    const summaryOn = el("input", { type: "checkbox", checked: !!st.summary_time });
+    const summaryTime = el("input", { type: "time", value: st.summary_time || "21:00", disabled: !st.summary_time });
+    summaryOn.addEventListener("change", () => { summaryTime.disabled = !summaryOn.checked; });
+    const defaultTime = el("input", { type: "time", value: st.default_time });
+    const remind = remindSelect("remind_before", st.remind_choices, st.remind_before);
+    const hidePreviews = el("input", { type: "checkbox", checked: st.hide_link_previews });
+    const mentionAll = el("select", { name: "mention_all" },
+      el("option", { value: "0", selected: !st.mention_all }, "まとめ投稿だけ"),
+      el("option", { value: "1", selected: st.mention_all }, "登録・期限前の通知・まとめ投稿"));
+    const saveServer = el("button", { type: "button", class: "btn primary" }, "保存");
+    saveServer.addEventListener("click", () => saveSettings("/settings", "PATCH", {
+      channel_id: channel.value,
+      remind_before: Number(remind.value),
+      summary_time: summaryOn.checked ? summaryTime.value : "off",
+      default_time: defaultTime.value,
+      hide_link_previews: hidePreviews.checked,
+      mention_all: mentionAll.value === "1",
+    }, saveServer));
+    v.append(el("section", { class: "panel" },
+      el("h2", {}, "サーバーの設定"),
+      el("span", { class: "hint" }, `時刻は ${st.timezone}。サーバーのみんなに反映されます。`),
+      field("通知・まとめ投稿のチャンネル", channel, st.channels.length ? null : "チャンネル一覧を取得できませんでした"),
+      el("div", { class: "row2" },
+        field("期限前のチャンネル通知", remind),
+        field("時刻を省略したときの期限", defaultTime)),
+      field("毎日のまとめ投稿",
+        el("div", { class: "row" }, el("label", { class: "toggle" }, summaryOn, "オン"), summaryTime)),
+      field("本文の URL のカード",
+        el("div", { class: "row" }, el("label", { class: "toggle" }, hidePreviews, "出さない")),
+        "通知や Web から登録したときの投稿で、内容に書かれた URL がカード（プレビュー）に展開されないようにする"),
+      field("課題通知ロール",
+        el("div", {}, st.notify_role ? `@${st.notify_role.name || "（削除されたロール）"}` : "なし"),
+        "作成・変更は Discord の /hw role setup から（ロールの管理権限が必要）"),
+      field("通知ロールをメンションするとき", mentionAll, "まとめ投稿は載せるものがある日だけ。期限前の通知は 22:00〜7:00 には送らない"),
+      el("div", { class: "btns" }, saveServer)));
 
-  // 自分の DM 通知
-  const dm = remindSelect("dm", st.remind_choices, st.my_dm_remind_before);
-  const saveDm = el("button", { type: "button", class: "btn primary" }, "保存");
-  saveDm.addEventListener("click", () => saveSettings("/me/notify", "PUT", { remind_before: Number(dm.value) || null }, saveDm));
-  v.append(el("section", { class: "panel" },
-    el("h2", {}, "自分への DM 通知"),
-    field("未完了の宿題・テストを DM で知らせるタイミング", dm, "サーバーメンバーからの DM を許可しておいてください"),
-    el("div", { class: "btns" }, saveDm)));
+    // 自分の DM 通知
+    const dm = remindSelect("dm", st.remind_choices, st.my_dm_remind_before);
+    const saveDm = el("button", { type: "button", class: "btn primary" }, "保存");
+    saveDm.addEventListener("click", () => saveSettings("/me/notify", "PUT", { remind_before: Number(dm.value) || null }, saveDm));
+    v.append(el("section", { class: "panel" },
+      el("h2", {}, "このサーバーの宿題の DM 通知"),
+      field("未完了の宿題・テストを DM で知らせるタイミング", dm, "サーバーメンバーからの DM を許可しておいてください"),
+      el("div", { class: "btns" }, saveDm)));
+  }
+
+  v.append(mySettingsPanel(mine));
+  v.append(await tokenPanel());
 
   // 毎週の宿題
   const panel = el("section", { class: "panel" }, el("h2", {}, "毎週の宿題"),
@@ -958,7 +1030,7 @@ async function viewSettings(v) {
     subject: el("input", { maxlength: 30, placeholder: "例: 英語", list: "subjects" }),
     title: el("input", { maxlength: 100, placeholder: "例: 単語テストの勉強" }),
     weekday: el("select", {}, ...WEEKDAY_NAMES.map((w, i) => el("option", { value: i }, w))),
-    time: el("input", { type: "time", value: st.default_time }),
+    time: el("input", { type: "time", value: st?.default_time || "08:30" }),
     memo: el("input", { maxlength: 1000, placeholder: "メモ（任意）" }),
   };
   const addBtn = el("button", { type: "button", class: "btn primary" }, "追加");
@@ -980,7 +1052,62 @@ async function viewSettings(v) {
   v.append(panel);
 }
 
+/// API トークン（CLI の hw コマンドや、AI に操作させるときに使う）。issued は発行したばかりのトークン（今だけ表示）
+async function tokenPanel(issued = null) {
+  const panel = el("section", { class: "panel" }, el("h2", {}, "API トークン（CLI 用）"),
+    el("span", { class: "hint" }, "hw コマンド（CLI）で使うトークンです。Claude Code などの AI にコマンドを実行させて、宿題を登録・完了することもできます。トークンを知っている人は、あなたとして宿題を操作できるので、人に見せないでください。"));
+  let tokens = [];
+  try { tokens = await api("/api/tokens"); } catch (err) { panel.append(el("div", { class: "hint" }, err.message)); return panel; }
+
+  if (issued) {
+    const login = `hw login --url ${location.origin}`;
+    panel.append(el("div", { class: "repeat", style: "flex-direction:column;align-items:stretch;gap:8px" },
+      el("strong", {}, `「${issued.name}」を発行しました`),
+      el("span", { class: "hint" }, "このトークンは今だけ表示されます。画面を移る前にコピーしてください。"),
+      el("code", { class: "token-box" }, issued.token),
+      el("div", {}, el("button", { type: "button", class: "btn small", onclick: () => copyText(issued.token, "トークンをコピーしました") }, "トークンをコピー")),
+      el("span", { class: "hint" }, "CLI のインストールとログイン（トークンを聞かれたら貼り付け）:"),
+      el("code", { class: "token-box" }, `cargo install --locked --git https://github.com/okonomiyak/discord_task_bot hw-cli\n${login}`)));
+  }
+  if (!tokens.length) panel.append(el("div", { class: "hint" }, "まだありません"));
+  for (const t of tokens) {
+    panel.append(el("div", { class: "repeat" },
+      el("div", { class: "body" },
+        el("span", { class: "title block" }, t.name),
+        el("div", { class: "meta" },
+          el("span", {}, `作成 ${fmtDate(t.created_at)}`),
+          el("span", {}, t.last_used_at ? `最後に使った日 ${fmtDate(t.last_used_at)}` : "まだ使われていません"))),
+      el("button", {
+        type: "button", class: "btn danger", style: "margin:0",
+        onclick: async (e) => {
+          if (!confirm(`トークン「${t.name}」を削除しますか？このトークンを使っている CLI は使えなくなります。`)) return;
+          e.currentTarget.disabled = true;
+          try { await api(`/api/tokens/${t.id}`, { method: "DELETE" }); toast("削除しました"); render(); }
+          catch (err) { toast(err.message); e.currentTarget.disabled = false; }
+        },
+      }, "削除")));
+  }
+
+  const name = el("input", { maxlength: 40, placeholder: "例: ノート PC" });
+  const issue = el("button", { type: "button", class: "btn primary" }, "発行");
+  issue.addEventListener("click", async () => {
+    issue.disabled = true;
+    try {
+      const t = await api("/api/tokens", { method: "POST", body: { name: name.value } });
+      panel.replaceWith(await tokenPanel(t));
+    } catch (err) { toast(err.message); issue.disabled = false; }
+  });
+  panel.append(el("div", { class: "repeat", style: "flex-direction:column;align-items:stretch;gap:10px" },
+    el("strong", {}, "新しく発行する"),
+    field("名前（どこで使うか）", name),
+    el("div", { class: "btns" }, issue)));
+  return panel;
+}
+
 async function render() {
+  // 自分だけのスペースにはタスクがない
+  $("#tabs button[data-tab=tasks]").hidden = isPersonal();
+  if (isPersonal() && state.tab === "tasks") state.tab = "todo";
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === state.tab));
   $("#open-settings").classList.toggle("active", state.tab === "settings");
   $("#open-help").classList.toggle("active", state.tab === "help");
@@ -1007,6 +1134,7 @@ function setKind(kind) {
   state.editing.type = kind;
   document.querySelectorAll("#kind-seg button").forEach((b) => b.classList.toggle("active", b.dataset.kind === kind));
   const isTask = kind === "task";
+  $("#private-wrap").hidden = isTask || !!state.editing.item || isPersonal();
   $("[data-for=hw]").hidden = isTask;
   $("[data-for=task]").hidden = !isTask;
   $("#title-label").textContent = isTask ? "タイトル" : "内容";
@@ -1027,6 +1155,9 @@ async function openEditor(type, item = null, copyFrom = null) {
   const f = $("#form");
   f.reset(); $("#form-error").textContent = ""; $("#picker").value = "";
   $("#kind-seg").hidden = !!item;
+  $("#kind-seg button[data-kind=task]").hidden = isPersonal();
+  // 自分だけのものを複製するときは、自分だけのまま
+  $("#private").checked = !!copyFrom?.personal;
   $("#form-title").textContent = item ? `#${item.id} を編集` : copyFrom ? `#${copyFrom.id} を複製して追加` : "追加";
   $("#delete").hidden = !item || (type !== "task" && !item.can_delete);
   $("#duplicate").hidden = !item;
@@ -1051,16 +1182,21 @@ $("#form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target, { type, item } = state.editing;
   const save = $("#save"); save.disabled = true; $("#form-error").textContent = "";
+  let personalAdded = false;
   try {
     if (type === "task") {
       const body = { title: f.elements.title.value, description: f.elements.memo.value, priority: f.elements.priority.value, due: f.elements.due.value };
       await api(item ? g(`/tasks/${item.id}`) : g("/tasks"), { method: item ? "PATCH" : "POST", body });
     } else {
       const body = { kind: type, subject: f.elements.subject.value, title: f.elements.title.value, due: f.elements.due.value, memo: f.elements.memo.value };
-      await api(item ? g(`/homework/${item.id}`) : g("/homework"), { method: item ? "PATCH" : "POST", body });
+      // 「自分だけ」にしたら、サーバーではなく自分だけのスペースに登録する
+      const toPersonal = !item && !isPersonal() && $("#private").checked;
+      const path = item ? g(`/homework/${item.id}`) : toPersonal ? `/api/guilds/${personalId()}/homework` : g("/homework");
+      await api(path, { method: item ? "PATCH" : "POST", body });
+      personalAdded = !item && (toPersonal || isPersonal());
     }
     $("#editor").close();
-    toast(item ? "更新しました" : "登録しました（Discord にも投稿されます）");
+    toast(item ? "更新しました" : personalAdded ? "自分だけの予定として登録しました" : "登録しました（Discord にも投稿されます）");
     render();
   } catch (err) { $("#form-error").textContent = err.message; }
   finally { save.disabled = false; }
@@ -1127,7 +1263,8 @@ function takeLink() {
   if (state.me.avatar_url) $("#avatar").src = state.me.avatar_url; else $("#avatar").hidden = true;
   $("#avatar").title = state.me.name;
   $("#me-name").textContent = state.me.name;
-  const guilds = state.me.guilds;
+  // サーバーのあとに「自分だけ」（自分だけの宿題・テスト。サーバーに入っていなくても使える）
+  const guilds = [...state.me.guilds, state.me.personal];
   if (link) {
     if (guilds.some((gd) => gd.id === link.guild)) { state.guild = link.guild; localStorage.setItem("guild", state.guild); }
     if (LINK_TABS.includes(link.tab)) { state.tab = link.tab; localStorage.setItem("tab", state.tab); }
