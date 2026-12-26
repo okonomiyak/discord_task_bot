@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 自宅 PC のボットを指定したコミットに更新し、ビルドして再起動する。
-# GitHub Actions（.github/workflows/deploy.yml）から呼ばれるが、手で実行してもよい。
+# scripts/auto-deploy.sh から呼ばれるが、手で実行してもよい。
 #
 #   scripts/deploy.sh <ボットのディレクトリ> [コミット（省略時は origin/master）] [サービス名（省略時は task-bot）]
 #
@@ -15,7 +15,7 @@ HEALTH_SECONDS=${HEALTH_SECONDS:-20}
 BIN=target/release/discord_task_bot
 
 log() { echo "==> $*"; }
-fail() { echo "::error::$*" >&2; exit 1; }
+fail() { echo "エラー: $*" >&2; exit 1; }
 
 # root でなければ sudo -n（パスワードなし sudo が必要）で systemctl を呼ぶ
 SUDO=()
@@ -48,7 +48,7 @@ else
 fi
 
 # --- ビルド -------------------------------------------------------------
-# systemd や Actions のランナーからだと PATH / HOME に cargo が無いことがあるので探す（start.sh と同じ）
+# systemd からだと PATH / HOME に cargo が無いことがあるので探す（start.sh と同じ）
 if ! command -v cargo >/dev/null 2>&1; then
     for dir in "${HOME:-}/.cargo/bin" /root/.cargo/bin; do
         if [ -x "$dir/cargo" ]; then
@@ -78,8 +78,8 @@ restore_binary() {
 
 log "ビルド: cargo build --release --locked"
 if ! cargo build --release --locked; then
-    rollback_source || echo "::warning::ソースを前のコミットに戻せませんでした" >&2
-    restore_binary || echo "::warning::前のバイナリを戻せませんでした" >&2
+    rollback_source || echo "警告: ソースを前のコミットに戻せませんでした" >&2
+    restore_binary || echo "警告: 前のバイナリを戻せませんでした" >&2
     fail "ビルドに失敗しました。ボットは再起動していません（前のバージョンのまま動いています）"
 fi
 
@@ -104,8 +104,7 @@ if sctl restart "$SERVICE" && healthy; then
     exit 0
 fi
 
-# 公開リポジトリでは Actions のログを誰でも読めるので、ボットのログはここに出さない
-log "起動しなかったので前のバージョンに戻します（原因はサーバーの journalctl -u $SERVICE で確認してください）"
+log "起動しなかったので前のバージョンに戻します（原因は journalctl -u $SERVICE で確認してください）"
 sctl stop "$SERVICE" || true
 restored=yes
 rollback_source || restored=no
@@ -118,4 +117,4 @@ sctl reset-failed "$SERVICE" || true
 if sctl restart "$SERVICE" && healthy && [ "$restored" = yes ]; then
     fail "新しいバージョンが起動しなかったため、前のバージョン（$(git log -1 --format='%h' "$PREV")）に戻しました"
 fi
-fail "新しいバージョンが起動せず、前のバージョンにも戻せませんでした。サーバーの journalctl -u $SERVICE を確認してください"
+fail "新しいバージョンが起動せず、前のバージョンにも戻せませんでした。journalctl -u $SERVICE を確認してください"

@@ -157,46 +157,39 @@ git pull && cargo build --release && sudo systemctl restart discord-task-bot
 
 `.env` と `tasks.db` は `WorkingDirectory` から読み書きされます。
 
-#### GitHub Actions で自動デプロイする
+#### master を自動でデプロイする
 
-master に push（PR をマージ）して CI が通ると、自宅 PC の
-[セルフホストランナー](https://docs.github.com/ja/actions/hosting-your-own-runners)が
-`scripts/deploy.sh` を実行し、ボットを更新して再起動します（`.github/workflows/deploy.yml`）。
+自宅 PC のタイマーが 2 分ごとに GitHub を確認し、master に新しいコミットがあって CI が成功していたら
+`scripts/deploy.sh` でボットを更新して再起動します（`scripts/auto-deploy.sh`）。
+自宅 PC から取りに行くだけなので、GitHub Actions のランナーや、GitHub のトークンは要りません。
 
-- `git pull`（早送りのみ）→ `cargo build --release --locked` → `systemctl restart` → 20 秒間動いているか確認
+- `git fetch`（早送りのみ）→ `cargo build --release --locked` → `systemctl restart` → 20 秒間動いているか確認
 - ビルドに失敗したら再起動しません（前のバージョンのまま動き続けます）
-- 再起動後に落ちたら、前のコミットとバイナリに戻して再起動し、ジョブを失敗にします
-  （Actions のログは公開されるのでボットのログは出しません。原因は自宅 PC の `journalctl -u <サービス名>` で確認します）
-- Actions 画面の **Deploy → Run workflow** から手動でも実行できます
+- 再起動後に落ちたら、前のコミットとバイナリに戻して再起動します
+- 失敗したコミットは繰り返しません。次のコミットを待つか、手で実行してください:
+  `scripts/deploy.sh /root/discord_task_bot`
 
 設定（初回だけ）:
 
-1. **ランナーを登録する**: GitHub のリポジトリの **Settings → Actions → Runners → New self-hosted runner** で
-   Linux / x64 を選び、表示されるコマンドを自宅 PC で実行します。`config.sh` には `--labels task-bot` を付けます。
+1. ボットのディレクトリは **master ブランチ**のチェックアウトにして、追跡中のファイルを直接書き換えないでください
+   （変更があるとデプロイは止まります。`.env` と `tasks.db` は追跡対象外なので大丈夫です）
+2. タイマーを入れます。ボットが `/root/discord_task_bot` 以外にあるときや、サービス名が `task-bot` でないときは、
+   コピーした `task-bot-deploy.service` の `ExecStart` を直してください
    ```bash
-   mkdir ~/actions-runner && cd ~/actions-runner
-   # 画面に出る curl / tar を実行してから:
-   ./config.sh --url https://github.com/<owner>/discord_task_bot --token <画面のトークン> --labels task-bot
-   sudo ./svc.sh install "$(whoami)"   # サービスとして常駐させる
-   sudo ./svc.sh start
+   sudo cp systemd/task-bot-deploy.* /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now task-bot-deploy.timer
    ```
-   root で動かす場合は `config.sh` の前に `export RUNNER_ALLOW_RUNASROOT=1` が必要です。
-   root 以外で動かす場合は、そのユーザーがボットのディレクトリに書き込めて、
-   `sudo -n systemctl restart <サービス名>`（と `stop` / `is-active` / `reset-failed`）を
-   パスワードなしで実行できるようにしてください。
-2. **変数を設定する**: **Settings → Secrets and variables → Actions → Variables** に追加します。
-   | 名前 | 例 | 説明 |
-   |---|---|---|
-   | `BOT_DIR` | `/root/discord_task_bot` | ボットが動いているディレクトリ（必須。未設定のあいだはデプロイしません） |
-   | `BOT_SERVICE` | `task-bot` | systemd のサービス名（省略時は `task-bot`） |
-3. `BOT_DIR` は **master ブランチ**のチェックアウトにして、追跡中のファイルを直接書き換えないでください
-   （変更があるとデプロイは止まります。`.env` と `tasks.db` は追跡対象外なので大丈夫です）。
 
-> **公開リポジトリの場合の注意**: セルフホストランナーは、PR のワークフローからも使われる可能性があります。
-> **Settings → Actions → General → Approval for running fork pull request workflows from contributors** を
-> **Require approval for all external contributors** にして、知らない人の PR のワークフローが
-> 承認なしで動かないようにしてください（このリポジトリのワークフローは PR ではランナーを使いません）。
-> 心配ならリポジトリを非公開にするのが確実です。
+結果は自宅 PC で確認します:
+
+```bash
+systemctl list-timers task-bot-deploy.timer   # 次に確認する時刻
+journalctl -u task-bot-deploy                 # デプロイのログ
+```
+
+> **master に入ったコードは自宅 PC で実行されます。** Settings → Branches で master を保護し、
+> PR と CI の成功を必須にしてください。
 
 ### Web ダッシュボードを有効にする
 

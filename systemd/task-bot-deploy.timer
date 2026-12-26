@@ -1,0 +1,9 @@
+[Unit]
+Description=task_bot の新しいコミットを 2 分ごとに確認する
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+
+[Install]
+WantedBy=timers.target
