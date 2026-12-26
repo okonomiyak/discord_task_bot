@@ -1,0 +1,10 @@
+[Unit]
+Description=task_bot の自動デプロイ（CI が成功した master を反映する）
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/root/discord_task_bot/scripts/auto-deploy.sh /root/discord_task_bot task-bot
+TimeoutStartSec=30min
