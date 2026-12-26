@@ -65,15 +65,21 @@ if [ -x "$BIN" ]; then cp -p "$BIN" "$BIN.prev"; fi
 
 rollback_source() {
     if [ "$(git rev-parse HEAD)" != "$PREV" ]; then
-        git reset --quiet --keep "$PREV"
+        git reset --quiet --keep "$PREV" || return 1
         log "ソースを $(git log -1 --format='%h' "$PREV") に戻しました"
     fi
 }
 
+# 実行中のバイナリに cp で上書きすると Text file busy で失敗するので、別名で置いてから差し替える
+restore_binary() {
+    [ -f "$BIN.prev" ] || return 1
+    cp -p "$BIN.prev" "$BIN.tmp" && mv -f "$BIN.tmp" "$BIN"
+}
+
 log "ビルド: cargo build --release --locked"
 if ! cargo build --release --locked; then
-    rollback_source
-    if [ -f "$BIN.prev" ]; then cp -p "$BIN.prev" "$BIN"; fi
+    rollback_source || echo "::warning::ソースを前のコミットに戻せませんでした" >&2
+    restore_binary || echo "::warning::前のバイナリを戻せませんでした" >&2
     fail "ビルドに失敗しました。ボットは再起動していません（前のバージョンのまま動いています）"
 fi
 
@@ -93,24 +99,23 @@ healthy() {
 }
 
 log "再起動: $SERVICE"
-sctl restart "$SERVICE"
-if healthy; then
+if sctl restart "$SERVICE" && healthy; then
     log "デプロイ完了: $(git log -1 --format='%h %s')"
     exit 0
 fi
 
-echo "::group::journalctl -u $SERVICE"
-"${SUDO[@]}" journalctl -u "$SERVICE" -n 50 --no-pager || true
-echo "::endgroup::"
-
-log "起動しなかったので前のバージョンに戻します"
-rollback_source
-if [ -f "$BIN.prev" ]; then
-    cp -p "$BIN.prev" "$BIN"
-    sctl reset-failed "$SERVICE" || true
-    sctl restart "$SERVICE"
-    if healthy; then
-        fail "新しいバージョンが起動しなかったため、前のバージョン（$(git log -1 --format='%h' "$PREV")）に戻しました"
-    fi
+# 公開リポジトリでは Actions のログを誰でも読めるので、ボットのログはここに出さない
+log "起動しなかったので前のバージョンに戻します（原因はサーバーの journalctl -u $SERVICE で確認してください）"
+sctl stop "$SERVICE" || true
+restored=yes
+rollback_source || restored=no
+# start.sh は起動時にもビルドし、その間も active に見える。先にビルドを済ませて、
+# 下の healthy がボット本体を確認できるようにする
+if [ "$restored" = no ] || ! cargo build --release --locked; then
+    restore_binary || restored=no
 fi
-fail "新しいバージョンが起動せず、前のバージョンにも戻せませんでした。journalctl -u $SERVICE を確認してください"
+sctl reset-failed "$SERVICE" || true
+if sctl restart "$SERVICE" && healthy && [ "$restored" = yes ]; then
+    fail "新しいバージョンが起動しなかったため、前のバージョン（$(git log -1 --format='%h' "$PREV")）に戻しました"
+fi
+fail "新しいバージョンが起動せず、前のバージョンにも戻せませんでした。サーバーの journalctl -u $SERVICE を確認してください"

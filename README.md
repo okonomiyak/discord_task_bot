@@ -165,7 +165,8 @@ master に push（PR をマージ）して CI が通ると、自宅 PC の
 
 - `git pull`（早送りのみ）→ `cargo build --release --locked` → `systemctl restart` → 20 秒間動いているか確認
 - ビルドに失敗したら再起動しません（前のバージョンのまま動き続けます）
-- 再起動後に落ちたら、前のコミットとバイナリに戻して再起動し、ジョブを失敗にします（ログに journalctl を出します）
+- 再起動後に落ちたら、前のコミットとバイナリに戻して再起動し、ジョブを失敗にします
+  （Actions のログは公開されるのでボットのログは出しません。原因は自宅 PC の `journalctl -u <サービス名>` で確認します）
 - Actions 画面の **Deploy → Run workflow** から手動でも実行できます
 
 設定（初回だけ）:
@@ -181,7 +182,7 @@ master に push（PR をマージ）して CI が通ると、自宅 PC の
    ```
    root で動かす場合は `config.sh` の前に `export RUNNER_ALLOW_RUNASROOT=1` が必要です。
    root 以外で動かす場合は、そのユーザーがボットのディレクトリに書き込めて、
-   `sudo -n systemctl restart <サービス名>`（と `is-active` / `reset-failed`、`journalctl`）を
+   `sudo -n systemctl restart <サービス名>`（と `stop` / `is-active` / `reset-failed`）を
    パスワードなしで実行できるようにしてください。
 2. **変数を設定する**: **Settings → Secrets and variables → Actions → Variables** に追加します。
    | 名前 | 例 | 説明 |
